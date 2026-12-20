@@ -38,27 +38,27 @@ export function RecoveryMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // key, a global sign-out would silently kill every banked recovery code in the account. The two secrets
     // have opposite lifetimes, so they live in two independent records.
     //
-    // ADOPTION, BELOW, RE-HASHES NOTHING. An account with no recovery key yet has recovery records (if any)
-    // whose HMACs were computed under the CURRENT session key bytes, so on first use this copies those exact
-    // bytes into the recovery record. Every stored hash keeps verifying unchanged: no record is rewritten, no
-    // code is re-minted, and there is no window in which a banked code is dead. From that point the two keys
-    // are independent and only an explicit regenerate replaces a code.
+    // On a new install the key is a fresh CSPRNG key, separate from the session key, so one leaked secret
+    // cannot forge both session tokens and recovery-code hashes. A present, valid record is returned as
+    // stored, byte for byte, and is never rewritten, so every hash minted under it keeps verifying.
     //
-    // WHY THE SESSION KEY IS READ FROM STORAGE AND NEVER THROUGH sessionSigningKey(): that accessor GENERATES
-    // and persists a fresh key when the record is absent or corrupt. Calling it here would let the adoption
-    // freeze a brand-new key that no stored hash was ever computed under, and it would do it durably. A direct
-    // read cannot.
+    // ONE STATE KEEPS A COPY. A recovery record with no keyProof was minted before any recovery key record
+    // was stored, under the session key bytes. When there is no valid recovery key record, such a recovery
+    // record exists, and a valid session key record exists, the key stored is a copy of those session key
+    // bytes, so every banked code keeps verifying with no re-hash. The copy is flagged adoptedFromSessionKey
+    // and carries sessionKeyCreatedAt, the copied key's own birth date, so recoveryRecordKeyLive can still
+    // date it after terminate-all deletes the session key. Every other state (a fresh install, recovery
+    // records that all carry keyProof, or no valid session key to copy) draws a CSPRNG key.
     //
-    // ORDERING (load-bearing, see terminateAllSessions): the adoption must run BEFORE any delete of the session
-    // key. terminateAllSessions therefore calls this first and deletes second. If it is interrupted between the
-    // two, the account keeps a working session key AND a materialised recovery key, so the worst outcome of an
-    // interruption is that the sign-out did not happen, never that a factor was lost.
+    // The session key is read from storage and never through sessionSigningKey(): that accessor GENERATES
+    // and persists a fresh key when the record is absent or corrupt, and no stored hash was computed under
+    // it. terminateAllSessions calls this BEFORE it deletes the session key, so an interruption between the
+    // two can only mean the sign-out did not happen, never that a banked code was lost.
     //
-    // A cold account with NO session key falls through to a fresh CSPRNG key. That is the correct answer in
-    // both cases it can arise: a brand-new DO (which has no recovery record to invalidate), and an account
-    // whose session key was already deleted by a sign-out that predates the recovery key (whose codes are
-    // already dead, and for which no key anywhere can revive them). Both are recorded as closed auth signals
-    // so the pack can tell them apart.
+    // A record whose key is short or not base64url is treated as absent and replaced, because nothing can be
+    // hashed under such a value and a locked-out Owner must reach a clean refusal and never an exception.
+    // The draw and the put both run inside the gate, so two concurrent first callers store one key.
+    // The accessor takes no argument and returns bytes only; the key never leaves the Durable Object.
     async recoverySigningKey(): Promise<Uint8Array> {
       const fromRecord = (rec: { key?: unknown } | undefined): Uint8Array | null => {
         if (rec !== undefined && typeof rec.key === "string" && rec.key.length > 0) {
@@ -76,30 +76,30 @@ export function RecoveryMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       // read with no gate.
       const existing = fromRecord(await this.state.storage.get<{ key: string; createdAt: string }>(RECOVERY_SIGNING_KEY_KEY));
       if (existing !== null) return existing;
-      // Not materialised yet: adopt-or-generate atomically, so two concurrent callers on a cold record cannot
+      // Not materialised yet: copy-or-generate atomically, so two concurrent callers on a cold record cannot
       // each write a different key and leave hashes minted under the loser. Re-read inside the gate.
       return this.blockConcurrencyWhile(async () => {
         const reread = fromRecord(await this.state.storage.get<{ key: string; createdAt: string }>(RECOVERY_SIGNING_KEY_KEY));
         if (reread !== null) return reread;
         const sessionRec = await this.state.storage.get<{ key: string; createdAt?: string }>(PASSKEY_SESSION_KEY_KEY);
-        const adopted = fromRecord(sessionRec);
-        if (adopted !== null) {
-          // sessionKeyCreatedAt is the ADOPTED key's OWN birth date, carried forward so the key-continuity
-          // test survives the session key being deleted afterwards. The session key we are reading has
-          // existed unbroken from that instant until now (a rotation in between would have stamped a later
-          // createdAt on the record we just read), so EVERY recovery record generated at or after it was
-          // minted under exactly these bytes. Without this the only way to date the adopted bytes is the
-          // session key record itself, which terminateAllSessions deletes one line later, and a healthy
-          // account would then read as "cannot prove a way back in" purely for having signed everyone out.
+        const sessionBytes = fromRecord(sessionRec);
+        let unprovenRecord = false;
+        if (sessionBytes !== null) {
+          for (const raw of (await this.state.storage.list<unknown>({ prefix: RECOVERY_PREFIX })).values()) {
+            if (isRecoveryRecordShaped(raw) && !(typeof raw.keyProof === "string" && raw.keyProof.length > 0)) unprovenRecord = true;
+          }
+        }
+        if (sessionBytes !== null && unprovenRecord) {
           await this.state.storage.put(RECOVERY_SIGNING_KEY_KEY, {
-            key: b64urlEncode(adopted),
+            key: b64urlEncode(sessionBytes),
             createdAt: nowMillisISO(),
             adoptedFromSessionKey: true,
             ...(typeof sessionRec?.createdAt === "string" && sessionRec.createdAt.length > 0 ? { sessionKeyCreatedAt: sessionRec.createdAt } : {}),
           });
           await this.recordAuthSignal("recovery-signing-key-adopted");
-          return adopted;
+          return sessionBytes;
         }
+        // An account that signed everyone out before it had a recovery key cannot revive codes minted earlier.
         const fresh = crypto.getRandomValues(new Uint8Array(RECOVERY_SIGNING_KEY_MIN_BYTES));
         await this.state.storage.put(RECOVERY_SIGNING_KEY_KEY, { key: b64urlEncode(fresh), createdAt: nowMillisISO() });
         await this.recordAuthSignal("recovery-signing-key-generated");
@@ -111,7 +111,7 @@ export function RecoveryMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // itself, the recovery-side twin of sessionSigningKeyHealth. The session key's health does not answer "can
     // a banked recovery code still verify?", since the two keys are independent, so this is the diagnostic
     // surface for the recovery key specifically. `materialised` false is not a fault: it means no recovery
-    // operation has run on this DO yet, so the key is still to be adopted from the session key on first use.
+    // operation has run on this DO yet, so the key is still to be copied or generated on first use.
     // Redaction-safe: booleans and an int age, never the key bytes.
     async recoverySigningKeyHealth(): Promise<{ materialised: boolean; ageMs?: number; adequateLength?: boolean; adoptedFromSessionKey?: boolean }> {
       const rec = await this.state.storage.get<{ key?: string; createdAt?: string; adoptedFromSessionKey?: boolean }>(RECOVERY_SIGNING_KEY_KEY);
@@ -663,9 +663,9 @@ export function RecoveryMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     //  - An adoption written before that stamp existed is dated only by the session key record itself: the
     //    record survives iff that record is STILL present, STILL byte-identical to the adopted key (so it was
     //    never rotated since) and no younger than the recovery record.
-    //  - No recovery key materialised at all means the key will be adopted from the session key on first use,
-    //    so the live key is the session key: the record survives iff that key is present and no younger than
-    //    it. Absent, there is nothing to adopt and a fresh key would be generated, under which nothing verifies.
+    //  - No recovery key materialised at all, for a record with no keyProof, means recoverySigningKey will copy
+    //    the session key on first use if that key is valid: the record survives iff it is valid and no younger
+    //    than the record. With no valid session key a fresh key is drawn, under which nothing verifies.
     // Anything not covered reads NOT live. An unprovable way back in is not a way back in, and the cost of the
     // two mistakes is not symmetric: a false "ready" told an operator to destroy their last credential.
     async recoveryRecordKeyLive(
@@ -690,10 +690,10 @@ export function RecoveryMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         return Number.isFinite(ms) && generatedMs >= ms;
       };
       const keyMaterialised = keyRec !== undefined && typeof keyRec.key === "string" && keyRec.key.length > 0;
-      if (!keyMaterialised) {
-        const sessionPresent = sessionRec !== undefined && typeof sessionRec.key === "string" && sessionRec.key.length > 0;
-        return sessionPresent && notOlderThan(sessionRec?.createdAt);
-      }
+      // No key record and this record has no keyProof: the copy rule in recoverySigningKey applies when the
+      // session key decodes to a usable key, so the record is live iff that key is no younger than it.
+      const sessionValid = typeof sessionRec?.key === "string" && /^[A-Za-z0-9_-]+$/.test(sessionRec.key) && Math.floor((sessionRec.key.length * 6) / 8) >= RECOVERY_SIGNING_KEY_MIN_BYTES;
+      if (!keyMaterialised) return sessionValid && notOlderThan(sessionRec?.createdAt);
       if (keyRec?.adoptedFromSessionKey !== true) return notOlderThan(keyRec?.createdAt);
       if (typeof keyRec.sessionKeyCreatedAt === "string") return notOlderThan(keyRec.sessionKeyCreatedAt);
       const stillTheSameSessionKey = typeof sessionRec?.key === "string" && sessionRec.key === keyRec.key;

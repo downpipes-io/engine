@@ -10,6 +10,8 @@
 //   * the worker does not exist yet (HTTP 404) -> a first deploy, nothing to preserve -> proceed
 //     with wrangler.toml unchanged;
 //   * the operator GENUINELY intends a reset / has no sources -> DOWNPIPE_ALLOW_BINDING_RESET=1.
+// With no Cloudflare session at all it refuses and says only "sign in": the override is not offered,
+// and it is not honoured either, because without a session nothing can be deployed.
 //
 // Run directly:  node scripts/sync-bindings.mjs    (wired into scripts/deploy.sh before deploy)
 
@@ -49,6 +51,68 @@ try {
 function die(msg) {
   console.error(`\n[sync-bindings] REFUSING TO DEPLOY: ${msg}\n`);
   process.exit(1);
+}
+
+// wrangler colours its errors even when its output is captured, so a quoted error would reach the operator's
+// log as raw escape codes. Every wrangler text this script quotes goes through plain() first.
+const ANSI_ESCAPE = /\u001b\[[0-9;]*[A-Za-z]/g;
+/** @param {string} text */
+function plain(text) {
+  return text.replace(ANSI_ESCAPE, "");
+}
+// quoted() keeps wrangler's own lines (its version line included) but drops the blank lines and the ruled
+// line under its banner, so the cut at 600 characters falls after the error rather than inside the banner.
+/** @param {string} err */
+function quoted(err) {
+  return err
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "" && !/^─+$/.test(l))
+    .join("\n  ")
+    .slice(0, 600);
+}
+
+// NO SESSION IS NOT A FAILED READ. When wrangler has no Cloudflare session (or the API rejects the token), it
+// cannot read the live worker and it cannot deploy one either, so the only true next step is to sign in.
+// The DOWNPIPE_ALLOW_BINDING_RESET=1 override is for a session that works and a read that still fails. It is
+// not printed here: it would teach a first-time operator a variable that drops console-attached sources on a
+// later deploy, and it would not make this deploy work. The wordings are wrangler 4.140.0's, measured:
+// "You are not authenticated" on a terminal, "In a non-interactive environment, it's necessary to set a
+// CLOUDFLARE_API_TOKEN" without one. Only wrangler's path meets these: on the token path a token is set, so a
+// rejection there is a refusal (below), not a missing session.
+const NO_SESSION = /not authenticated|necessary to set a CLOUDFLARE_API_TOKEN/i;
+/** @param {string} detail */
+function dieNoSession(detail) {
+  die(
+    `not signed in to Cloudflare: wrangler has no working session, so it cannot read or deploy "${scriptName}".\n` +
+      "  Sign in with `npx wrangler login`, or set CLOUDFLARE_API_TOKEN for a deploy with no browser, then run\n" +
+      "  `npm run deploy` again. Nothing was deployed.\n" +
+      `  ${detail}`,
+  );
+}
+
+// REFUSED IS NOT SIGNED OUT. Cloudflare's "Authentication error" (code 10000, or 9106) and HTTP 401 or 403 come
+// back for more than one cause: credentials it does not accept, credentials that work but belong to no
+// account matching the account id, and credentials that lack the permission for this worker. Wrangler's own
+// text for this answer names the second and third causes. So the refusal names all three and keeps the
+// account and permission hint; it does not say "not signed in". It does not offer
+// DOWNPIPE_ALLOW_BINDING_RESET=1 either: the deploy needs the same account and the same Workers Scripts:Edit
+// permission as this read, so the override cannot make this deploy work.
+const REFUSED = /Authentication error|\[code: (?:10000|9106)\]/i;
+/**
+ * @param {string} account
+ * @param {string} detail
+ */
+function dieRefused(account, detail) {
+  die(
+    `Cloudflare refused access to "${scriptName}" (an authentication error). Check all three causes:\n` +
+      "  1. the credentials are not valid: sign in again with `npx wrangler login`, or replace CLOUDFLARE_API_TOKEN;\n" +
+      `  2. ${account} is not an account these credentials belong to (check account_id in ${configArg},\n` +
+      "     or CLOUDFLARE_ACCOUNT_ID);\n" +
+      "  3. the credentials lack Workers Scripts:Edit on that account (the \"Edit Cloudflare Workers\" token template).\n" +
+      "  Then run `npm run deploy` again. Nothing was deployed.\n" +
+      `  ${detail}`,
+  );
 }
 function note(msg) {
   console.log(`[sync-bindings] ${msg}`);
@@ -93,7 +157,11 @@ async function readViaSettingsApi() {
   if (resp.status === 404) return NO_WORKER;
   const body = await resp.json().catch(() => null);
   if (!resp.ok || body?.success !== true) {
+    const codes = body?.errors?.map((/** @type {{ code?: number, message?: string }} */ e) => `[code: ${e.code}] ${e.message ?? ""}`).join("; ") ?? "";
     const why = body?.errors?.map((e) => e.message).filter(Boolean).join("; ") || `HTTP ${resp.status}`;
+    if (resp.status === 401 || resp.status === 403 || REFUSED.test(codes)) {
+      dieRefused(`account ${accountId}`, `Cloudflare answered CLOUDFLARE_API_TOKEN with HTTP ${resp.status}: ${codes || why}.`);
+    }
     await cannotProve(
       `could not read "${scriptName}"'s live bindings (Cloudflare: ${why}).\n` +
         `  The token needs Workers Scripts:Edit on account ${accountId} (the "Edit Cloudflare Workers" template),\n` +
@@ -111,20 +179,26 @@ async function readViaWrangler() {
   const wr = async (args) => {
     try {
       const { stdout } = await execFileAsync("npx", ["--prefix", engineRoot, "wrangler", ...args], { cwd: engineRoot, maxBuffer: 16 * 1024 * 1024 });
-      return { ok: true, stdout };
+      return { ok: true, stdout, err: "" };
     } catch (e) {
-      return { ok: false, err: `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}` };
+      return { ok: false, stdout: "", err: plain(`${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`) };
     }
   };
   const status = await wr(["deployments", "status", "--config", COMMITTED]);
   if (!status.ok) {
+    if (NO_SESSION.test(status.err)) dieNoSession(`wrangler said:\n  ${quoted(status.err)}`);
+    if (REFUSED.test(status.err)) dieRefused("the account this deploy targets", `wrangler said:\n  ${quoted(status.err)}`);
     if (/not found|does not exist|script_not_found|\b10007\b/i.test(status.err)) return NO_WORKER;
-    await cannotProve(`could not read the active deployment of "${scriptName}" via wrangler (are you \`wrangler login\`'d, on the right account?).\n  ${status.err.trim().slice(0, 300)}`);
+    await cannotProve(`could not read the active deployment of "${scriptName}" via wrangler (are you on the right account?).\n  ${quoted(status.err)}`);
   }
   const versionId = status.stdout.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/)?.[0];
   if (!versionId) await cannotProve(`could not find the active version id of "${scriptName}" in wrangler output.`);
   const view = await wr(["versions", "view", versionId, "--config", COMMITTED, "--json"]);
-  if (!view.ok) await cannotProve(`could not read version ${versionId} of "${scriptName}" via wrangler.\n  ${view.err.trim().slice(0, 300)}`);
+  if (!view.ok) {
+    if (NO_SESSION.test(view.err)) dieNoSession(`wrangler said:\n  ${quoted(view.err)}`);
+    if (REFUSED.test(view.err)) dieRefused("the account this deploy targets", `wrangler said:\n  ${quoted(view.err)}`);
+    await cannotProve(`could not read version ${versionId} of "${scriptName}" via wrangler.\n  ${quoted(view.err)}`);
+  }
   let parsed;
   try {
     parsed = JSON.parse(view.stdout.slice(view.stdout.indexOf("{")));

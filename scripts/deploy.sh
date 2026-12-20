@@ -28,13 +28,78 @@
 # Everything else (the read-only discovery token, the archive destination,
 # sources, downpipes) is set IN THE CONSOLE, guided step by step.
 #
-# BEFORE ANY OF THAT, a BLOCKING PREFLIGHT grades the tree this deploy is about to ship
-# (installed dependencies, typecheck, the build, then the customer validate chain). It is the
-# first thing that runs and it refuses on a failure and on a could-not-check alike. The argument
+# BEFORE ANY OF THAT, a SIGN-IN CHECK asks wrangler whether it has a Cloudflare session and stops in
+# seconds when it has none. Then a BLOCKING PREFLIGHT grades the tree this deploy is about to ship
+# (installed dependencies, typecheck, the build, then the customer validate chain). It runs before
+# anything touches the tree and it refuses on a failure and on a could-not-check alike. The argument
 # for it, and for which gates it runs and which it leaves to `npm run validate`, is at the
 # preflight itself below.
 set -e
 cd "$(dirname "$0")/.."; . ./scripts/node-floor.sh
+# CONSOLE_ORIGIN must be the address of the operator's own console. Refuses here, before the flag parser and the
+# preflight, so a wrong value costs seconds and not a full deploy. See scripts/console-origin-check.sh.
+. ./scripts/console-origin-check.sh
+
+# ============================================================================================
+# SIGN-IN CHECK. SECONDS, BEFORE THE 5 TO 12 MINUTE PREFLIGHT.
+# ============================================================================================
+#
+# The preflight below touches nothing in the account. Without this check a deploy with no Cloudflare
+# session would run all of it, meet the binding reconcile (the first step that reads the account) and
+# refuse there: 5 to 12 minutes to learn that wrangler is not signed in. This check asks wrangler first
+# and stops in seconds. It sits above the flag parser because no flag changes it: --skip-preflight skips
+# the grading, not the account the deploy needs.
+#
+# THE EXIT CODE IS NOT ENOUGH. `npx wrangler whoami` exits 0 when no session exists and prints
+# "You are not authenticated" (measured on wrangler 4.140.0). Under no terminal and no token, other
+# wrangler commands print "In a non-interactive environment, it's necessary to set a CLOUDFLARE_API_TOKEN".
+# So the words are read, and each of these two wordings stops the deploy as NOT SIGNED IN.
+#
+# "Authentication error" (Cloudflare code 10000) is NOT one of them. Cloudflare gives it for credentials it
+# does not accept, and also for working credentials with the wrong account id or too little permission, so
+# "not signed in" would be false for some of the operators who see it. A whoami that fails with it exits
+# non-zero and stops at COULD NOT CHECK below, which shows wrangler's own words; the binding reconcile names
+# the three causes when it meets the same answer.
+#
+# AN ANSWER THIS SCRIPT CANNOT READ DOES NOT STOP THE DEPLOY. A new wrangler wording must not block
+# every deploy. This check exists to fail fast, and the fail-safe stays where it was: the binding
+# reconcile reads the account before anything is deployed and refuses when it cannot.
+echo "This deploy runs a sign-in check (seconds), then a preflight that took 5 to 12 minutes when measured."
+echo "Checking that wrangler is signed in to Cloudflare..."
+set +e
+# NO_COLOR keeps wrangler's colour escape codes out of the text this script reads and prints.
+WHOAMI_OUTPUT="$(NO_COLOR=1 npx wrangler whoami 2>&1)"
+WHOAMI_EXIT=$?
+set -e
+if printf "%s" "$WHOAMI_OUTPUT" | grep -q -e "not authenticated" -e "necessary to set a CLOUDFLARE_API_TOKEN"; then
+  printf "%s\n" "$WHOAMI_OUTPUT"
+  echo ""
+  echo "NOT SIGNED IN: wrangler reports no Cloudflare session on this machine, so this deploy cannot read"
+  echo "or change your account."
+  echo "Sign in with \`npx wrangler login\`, or set a valid CLOUDFLARE_API_TOKEN for a deploy with no"
+  echo "browser, then run \`npm run deploy\` again."
+  echo ""
+  echo "NOTHING WAS DEPLOYED AND NOTHING WAS CHANGED. The preflight did not run."
+  exit 1
+elif [ "$WHOAMI_EXIT" -ne 0 ]; then
+  printf "%s\n" "$WHOAMI_OUTPUT"
+  echo ""
+  echo "COULD NOT CHECK THE CLOUDFLARE SIGN-IN: \`npx wrangler whoami\` exited $WHOAMI_EXIT. Its output is above."
+  echo "A deploy needs the account, so this stops before the preflight. Check the network and the session"
+  echo "(\`npx wrangler login\`), then run \`npm run deploy\` again. If the output says \"Authentication error\","
+  echo "Cloudflare refused the credentials: check that they are valid, that they belong to the account this"
+  echo "engine deploys to, and that they have Workers Scripts:Edit on it."
+  echo ""
+  echo "NOTHING WAS DEPLOYED AND NOTHING WAS CHANGED. The preflight did not run."
+  exit 2
+elif printf "%s" "$WHOAMI_OUTPUT" | grep -q "You are logged in"; then
+  printf "%s\n" "$WHOAMI_OUTPUT" | grep -e "You are logged in" -e "│" || true
+  echo "Signed in to Cloudflare. Check that the account above is the one this engine deploys to."
+else
+  printf "%s\n" "$WHOAMI_OUTPUT"
+  echo "The sign-in answer above was not in a form this script reads. Continuing: the binding reconcile"
+  echo "reads the account before anything is deployed, and it stops if the session does not work."
+fi
 
 # --enable-operational / --yes: the explicit override for B7. Without one of these, this script
 # REFUSES to auto-generate an operational key when OPERATIONAL_RETIRED is set (the durable marker
@@ -63,18 +128,48 @@ cd "$(dirname "$0")/.."; . ./scripts/node-floor.sh
 # default selection; this path generated the operational pair unconditionally, printed the outcome on the
 # sheet, and never asked. A flag is the smallest honest fix: the two paths now reach the same two postures,
 # and the terminal one still states which it landed in.
+#
+# --admin-token / --owner-email=<address>: the answer to the first-Owner question, given in the command so
+# an unattended deploy (CI, a pipe, an AI assistant's shell) can finish. A bare `read` there, with no flag
+# and no no-terminal default, would end a deploy with no terminal at that question every time, after the
+# Worker is live and its keys are set, and every re-run would end at the same place. With neither flag and
+# no terminal, a piped answer is read (a line with 1 and a line with the address, or a line with 2). With no
+# piped answer either, the deploy stops at that question and names the two flags. It does NOT default to the
+# admin token there: that path prints a standing break-glass bearer, and with no terminal the print lands in
+# a log (a CI log, a pipe, an assistant's transcript) that nobody chose to put it in.
 ENABLE_OPERATIONAL=0
 BREAK_GLASS_ONLY=0
 SKIP_PREFLIGHT=0
-BREAK_GLASS_ONLY=0
+ADMIN_TOKEN_FLAG=0
+OWNER_EMAIL_FLAG=0
+OWNER_EMAIL_ARG=""
 for arg in "$@"; do
   case "$arg" in
     --enable-operational|--yes) ENABLE_OPERATIONAL=1 ;;
     --break-glass-only) BREAK_GLASS_ONLY=1 ;;
     --skip-preflight) SKIP_PREFLIGHT=1 ;;
-    --break-glass-only) BREAK_GLASS_ONLY=1 ;;
+    --admin-token) ADMIN_TOKEN_FLAG=1 ;;
+    --owner-email=*) OWNER_EMAIL_FLAG=1; OWNER_EMAIL_ARG="${arg#--owner-email=}" ;;
   esac
 done
+
+if [ "$ADMIN_TOKEN_FLAG" = "1" ] && [ "$OWNER_EMAIL_FLAG" = "1" ]; then
+  echo "Refusing: --admin-token and --owner-email ask for two different first-Owner set-ups."
+  echo "Pass exactly one: --admin-token for a printed token, --owner-email=<address> for an emailed link."
+  exit 2
+fi
+if [ "$OWNER_EMAIL_FLAG" = "1" ]; then
+  case "$OWNER_EMAIL_ARG" in
+    *[[:space:]]*|*@*@*) OWNER_EMAIL_SHAPE=bad ;;
+    ?*@?*) OWNER_EMAIL_SHAPE=ok ;;
+    *) OWNER_EMAIL_SHAPE=bad ;;
+  esac
+  if [ "$OWNER_EMAIL_SHAPE" != "ok" ]; then
+    echo "Refusing: --owner-email needs one email address, written as --owner-email=owner@example.com."
+    echo "It got \"$OWNER_EMAIL_ARG\". Nothing was deployed and nothing was changed."
+    exit 2
+  fi
+fi
 
 # The two custody flags contradict each other, so the script refuses rather than letting an order-of-
 # evaluation accident pick a posture. Silently preferring either one would install key material the operator
@@ -376,6 +471,12 @@ deployfix_report_state_on_exit() {
   if [ "$DEPLOY_LANDED" != "1" ]; then
     return 0
   fi
+  if [ "${SECRET_LIST_STOPPED:-0}" = "1" ]; then
+    echo ""
+    echo "The new worker version is LIVE. The key steps did not run, so no key or secret was changed and the"
+    echo "keys this engine held before this run are as they were. Run \`npm run deploy\` again once the list can be read."
+    return 0
+  fi
   if [ "$KEYS_SETTLED" != "1" ]; then
     echo ""
     echo "STOPPED AFTER THE DEPLOY AND BEFORE THIS ENGINE'S KEYS WERE SETTLED (exit $exit_status)."
@@ -390,7 +491,9 @@ deployfix_report_state_on_exit() {
   echo ""
   echo "RE-RUN \`npm run deploy\`. It is safe and it resumes: it preserves the sources already attached"
   echo "from the console, it generates keys only when this engine has none, and it leaves the keys of an"
-  echo "engine that already has them untouched. Nothing here needs undoing first."
+  echo "engine that already has them untouched. If the re-run says ./recovery-kit already holds a key kit, a"
+echo "run stopped after the key generator wrote it: move ./recovery-kit aside, and delete its .staging folder"
+echo "(it holds private key values in plain text), then run \`npm run deploy\` again."
   echo ""
   echo "If you want to see the state for yourself before re-running:"
   echo "  npx wrangler secret list -c wrangler.deploy.toml    # SIGNER_PRIVATE present means keys exist"
@@ -398,7 +501,24 @@ deployfix_report_state_on_exit() {
 }
 trap deployfix_report_state_on_exit EXIT
 
-SECRETS="$(npx wrangler secret list 2>/dev/null || true)"
+# The secret list decides whether this engine already holds keys. An unreadable list must never read as
+# "no keys": the fresh-key branch below would replace the signer key and the break-glass key of a keyed
+# engine. So a failed list command, or an answer that is not a list, stops the deploy here, before any key
+# step, with no key read, generated or written.
+SECRET_LIST_FAILED=0
+SECRETS="$(npx wrangler secret list 2>/dev/null)" || SECRET_LIST_FAILED=1
+if [ "${SECRET_LIST_FAILED:-0}" = "0" ] && ! printf "%s" "$SECRETS" | tr -d ' \n\r\t' | grep -Eq '^(\[\]|\[\{"name":.*\}\])$'; then
+  SECRET_LIST_FAILED=1
+fi
+if [ "${SECRET_LIST_FAILED:-0}" != "0" ]; then
+  echo ""
+  echo "STOPPED: THE LIST OF THIS ENGINE'S SECRETS COULD NOT BE READ (exit 2)."
+  echo "Without that list this script cannot tell whether the engine already has keys, and it will not guess."
+  echo "No key was read, generated or written, and no key or secret was changed."
+  echo "Check that you are signed in (npx wrangler whoami) and that the network is up, then run \`npm run deploy\` again."
+  SECRET_LIST_STOPPED=1
+  exit 2
+fi
 
 # CONFIG_WRAP_KEY_INSTALLED records that a fresh ceremony below already PUT the wrap key. The top-up after
 # the key branch cannot infer it from $SECRETS, which was read before any put ran, and a second put would
@@ -659,10 +779,19 @@ if ! printf "%s" "$SECRETS" | grep -q '"CONFIG_WRAP_KEY"'; then
   fi
 fi
 
+BOOTSTRAP_ALREADY_CHOSEN=0
 if printf "%s" "$SECRETS" | grep -q '"BOOTSTRAP_OWNER_EMAIL"'; then
+  BOOTSTRAP_ALREADY_CHOSEN=1
   echo "BOOTSTRAP_OWNER_EMAIL is set; first-run set-up links go to that address."
 elif printf "%s" "$SECRETS" | grep -q '"ADMIN_TOKEN"'; then
+  BOOTSTRAP_ALREADY_CHOSEN=1
   echo "ADMIN_TOKEN is set; you can claim the first Owner with the break-glass token."
+fi
+if [ "$BOOTSTRAP_ALREADY_CHOSEN" = "1" ]; then
+  if [ "$ADMIN_TOKEN_FLAG" = "1" ] || [ "$OWNER_EMAIL_FLAG" = "1" ]; then
+    echo "The first-Owner set-up is already chosen on this engine, so --admin-token and --owner-email"
+    echo "change nothing on this deploy."
+  fi
 else
   # First-Owner bootstrap. The engine supports TWO independent paths and this deploy has
   # neither set, so offer a choice rather than forcing the email path (an operator without
@@ -671,16 +800,68 @@ else
   #      console's "Email me the set-up link" mails a 24h single-use first-Owner invite there.
   #   2) admin token - no email; a break-glass bearer, valid until retired, pasted into the console
   #      at sign-in, claims the first Owner while the role table is still empty.
-  echo ""
-  echo "First-Owner set-up. Choose how you will claim the first Owner account:"
-  echo "  1) Email link  (needs Cloudflare Email Sending)"
-  echo "  2) Admin token (no email; break-glass bearer, valid until retired)"
-  printf "Enter 1 or 2 [2]: "
-  read -r BOOTSTRAP_CHOICE
+  #
+  # HOW THE ANSWER ARRIVES:
+  #   --owner-email=<address>   the email link, to that address
+  #   --admin-token             the admin token
+  #   neither, on a TTY         ask; the default on a bare Enter is the admin token
+  #   neither, piped stdin      read "1" then the address, or "2"; anything else stops (exit 2)
+  #   neither, stdin a device   (/dev/null) stop (exit 2) and name the two flags; no token is made or printed
+  # The worker is live and its keys are settled here, so a stop costs only this step: the EXIT trap says so,
+  # and a re-run with a flag resumes and finishes it.
+  bootstrap_needs_answer() {
+    echo ""
+    echo "FIRST-OWNER SET-UP NEEDS AN ANSWER: $1."
+    echo "Re-run with one of these, and the deploy resumes at this step:"
+    echo "  npm run deploy -- --owner-email=<address>   an emailed set-up link (needs Cloudflare Email Sending)"
+    echo "  npm run deploy -- --admin-token             a break-glass admin token, printed once"
+    echo "No first-Owner secret was set, and no token was made or printed."
+    exit 2
+  }
+  OWNER_EMAIL=""
+  if [ "$OWNER_EMAIL_FLAG" = "1" ]; then
+    BOOTSTRAP_CHOICE="1"
+    OWNER_EMAIL="$OWNER_EMAIL_ARG"
+  elif [ "$ADMIN_TOKEN_FLAG" = "1" ]; then
+    BOOTSTRAP_CHOICE="2"
+  elif [ -t 0 ]; then
+    echo ""
+    echo "First-Owner set-up. Choose how you will claim the first Owner account:"
+    echo "  1) Email link  (needs Cloudflare Email Sending)"
+    echo "  2) Admin token (no email; break-glass bearer, valid until retired)"
+    printf "Enter 1 or 2 [2]: "
+    read -r BOOTSTRAP_CHOICE
+    if [ "$BOOTSTRAP_CHOICE" = "1" ]; then
+      printf "Owner email for the first-run set-up link (BOOTSTRAP_OWNER_EMAIL): "
+      read -r OWNER_EMAIL
+    fi
+  elif [ -c /dev/stdin ]; then
+    # Not a terminal but a character device: /dev/null, the stdin of a CI job or a detached run. There is
+    # no answer to read.
+    bootstrap_needs_answer "no flag was given, this is not an interactive terminal, and nothing was piped in"
+  else
+    # A pipe, a socket or a file: an answer was handed in (`printf '2\n' | npm run deploy`).
+    echo ""
+    echo "First-Owner set-up: no terminal, so the answer is read from standard input: a line with 1 and a"
+    echo "line with the owner email address (emailed set-up link), or a line with 2 (admin token)."
+    BOOTSTRAP_CHOICE=""
+    read -r BOOTSTRAP_CHOICE || true
+    if [ "$BOOTSTRAP_CHOICE" = "1" ]; then
+      read -r OWNER_EMAIL || true
+      if [ -z "$OWNER_EMAIL" ]; then
+        bootstrap_needs_answer "standard input chose the email link (1) but gave no address"
+      fi
+      case "$OWNER_EMAIL" in
+        *[[:space:]]*|*@*@*) bootstrap_needs_answer "standard input gave \"$OWNER_EMAIL\", which is not one email address" ;;
+        ?*@?*) ;;
+        *) bootstrap_needs_answer "standard input gave \"$OWNER_EMAIL\", which is not one email address" ;;
+      esac
+    elif [ "$BOOTSTRAP_CHOICE" != "2" ]; then
+      bootstrap_needs_answer "no flag was given, this is not an interactive terminal, and standard input gave neither 1 nor 2"
+    fi
+  fi
 
   if [ "$BOOTSTRAP_CHOICE" = "1" ]; then
-    printf "Owner email for the first-run set-up link (BOOTSTRAP_OWNER_EMAIL): "
-    read -r OWNER_EMAIL
     if [ -z "$OWNER_EMAIL" ]; then
       echo "No address given; falling back to the admin-token path."
       BOOTSTRAP_CHOICE="2"

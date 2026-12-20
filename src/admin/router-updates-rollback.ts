@@ -23,7 +23,7 @@ import type { AdminRouteStage } from "./diag-records.ts";
 import { jsonError, jsonResponse, rateLimited, recordAudit, recordAuditAfterSelfDeploy, recordBookkeepingAfterSelfDeploy, resolveRollbackTarget, validateDeployToken } from "./router-core.ts";
 import { resolveEngineAccount } from "./router-sources.ts";
 import { consoleRollbackTargetFrom, executeConsoleRollback } from "./router-updates-components.ts";
-import { noteUpdateAttempt, noteUpdateGuardRefusal } from "./router-updates-shared.ts";
+import { ACCOUNT_UNMARKED_DEPLOY_COPY, noteUpdateAttempt, noteUpdateGuardRefusal, releaseOfVersion, staleRollbackTarget, type UpdateHistoryEntries } from "./router-updates-shared.ts";
 import { runStandaloneRollback } from "./update-apply.ts";
 import { makeHealthGate } from "./update-gate.ts";
 import { parseComponentsRequest } from "./update-orchestrate.ts";
@@ -54,7 +54,7 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
   // changed" -- which is a claim about a record that may itself have failed to write.
   let stage: AdminRouteStage = "do-read";
   try {
-    const body = (await req.json()) as { token?: unknown; components?: unknown; dryRun?: unknown };
+    const body = (await req.json()) as { token?: unknown; components?: unknown; dryRun?: unknown; expectToVersion?: unknown };
     const token = typeof body.token === "string" ? body.token.trim() : "";
     // dryRun (ADDITIVE): an explicit opt-in PREVIEW. UNLIKE apply/ramp
     // (which default dryRun TRUE, going live is the opt-in), this route predates any dry-run concept
@@ -62,6 +62,10 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
     // today's behaviour. true reports the resolved target (and, on the engine arm, whether it would be
     // a PAIRED rollback) before any token is read or spent.
     const dryRun = body.dryRun === true;
+    // expectToVersion (ADDITIVE): the target the operator confirmed from the dry run above, which the console
+    // sends with the confirmed rollback (client-update.ts rollbackUpdate). Graded by staleRollbackTarget on
+    // each arm below; absent = the unconditional rollback every older client sends.
+    const expectToVersion = body.expectToVersion;
     // WHICH COMPONENT TO REVERT is read from `components` -- the PLURAL array the console actually
     // sends on every rollback call it makes: rollbackUpdate(token, ["console"]) from the post-apply
     // console build check (console update-console-check.ts:127), rollbackUpdate(token, [id]) from the
@@ -84,14 +88,34 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
       // anything else deploys it.
       if (dryRun) {
         const recResp = await scheduler.fetch(doURL("/update-status"), { method: "GET" });
-        const rec = (await recResp.json()) as { lastConsole?: { outcome?: string; fromVersion?: string } | null };
+        const rec = (await recResp.json()) as { lastConsole?: { outcome?: string; fromVersion?: string } | null; history?: UpdateHistoryEntries };
         const consoleTarget = consoleRollbackTargetFrom(rec).trim();
         if (consoleTarget === "") {
           await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "no-target");
           await noteUpdateAttempt(scheduler, "rollback-refused");
           return jsonError("there is no recorded prior console version to roll back to; nothing was changed. (A rollback target is recorded the first time you apply a console update from here.)", 400);
         }
-        return jsonResponse({ component: "console", outcome: "dry-run", toVersion: consoleTarget });
+        // toRelease names the target as a release the operator knows, when an apply from here deployed it.
+        const toRelease = releaseOfVersion(rec, "console", consoleTarget);
+        // guardsTarget: this engine grades expectToVersion (the guard below), so the console may tell the
+        // operator a moved target is refused. An engine without the guard never sends it.
+        return jsonResponse({ component: "console", outcome: "dry-run", toVersion: consoleTarget, ...(toRelease !== undefined ? { toRelease } : {}), guardsTarget: true as const });
+      }
+      // STALE-TARGET GUARD (console arm): only when the client confirmed a named version. The console's own
+      // known-good is read here for the comparison, and that same graded value is what the deploy below
+      // puts back (checkedTarget), so the version deployed is the version checked.
+      let checkedTarget: string | undefined;
+      if (expectToVersion !== undefined && expectToVersion !== null) {
+        const recResp = await scheduler.fetch(doURL("/update-status"), { method: "GET" });
+        const rec = (await recResp.json()) as { lastConsole?: { outcome?: string; fromVersion?: string } | null };
+        const current = consoleRollbackTargetFrom(rec).trim();
+        const stale = staleRollbackTarget(expectToVersion, current);
+        if (stale !== null) {
+          if (stale.status === 409) await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "stale-target");
+          await noteUpdateAttempt(scheduler, "rollback-refused");
+          return jsonError(stale.error, stale.status);
+        }
+        checkedTarget = current;
       }
       if (!validateDeployToken(token)) {
         await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "deploy-token");
@@ -102,9 +126,9 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
       if (accountId === null) {
         await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "account-unmarked");
         await noteUpdateAttempt(scheduler, "rollback-refused");
-        return jsonError("the engine's own Cloudflare account is not marked", 400);
+        return jsonError(ACCOUNT_UNMARKED_DEPLOY_COPY, 400);
       }
-      const r = await executeConsoleRollback({ env, scheduler, actor: { caller, sourceIp }, accountId, token });
+      const r = await executeConsoleRollback({ env, scheduler, actor: { caller, sourceIp }, accountId, token, ...(checkedTarget !== undefined ? { target: checkedTarget } : {}) });
       return jsonResponse(r);
     }
 
@@ -123,7 +147,7 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
     //                                            rather than deploy a stale/abandoned version)
     // The orchestration treats an empty target as a clean "no-target" (never a blind deploy).
     const recResp = await scheduler.fetch(doURL("/update-status"), { method: "GET" });
-    const rec = (await recResp.json()) as { pending: null | { fromVersion?: string }; last: null | { outcome?: string; fromVersion?: string }; lastConsole?: { minEngineVersion?: string } | null; versionDigests?: Record<string, string> };
+    const rec = (await recResp.json()) as { pending: null | { fromVersion?: string }; last: null | { outcome?: string; fromVersion?: string }; lastConsole?: { minEngineVersion?: string } | null; versionDigests?: Record<string, string>; history?: UpdateHistoryEntries };
     const target = resolveRollbackTarget(rec).trim();
     if (target === "") {
       await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "no-target");
@@ -143,7 +167,20 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
     // console can show the §6 copy line ahead of confirm. Nothing is read/changed beyond the status GET
     // above (no deploy token needed -- the engine holds no ambient Cloudflare credential either way).
     if (dryRun) {
-      return jsonResponse({ component: "engine", outcome: "dry-run", toVersion: target, ...(paired ? { paired: true as const, reason: PAIRED_ROLLBACK_COPY } : {}) });
+      // toRelease names the target as a release the operator knows, when an apply from here deployed it.
+      const toRelease = releaseOfVersion(rec, "engine", target);
+      // guardsTarget: this engine grades expectToVersion (the guard below), so the console may tell the
+      // operator a moved target is refused. An engine without the guard never sends it.
+      return jsonResponse({ component: "engine", outcome: "dry-run", toVersion: target, ...(toRelease !== undefined ? { toRelease } : {}), guardsTarget: true as const, ...(paired ? { paired: true as const, reason: PAIRED_ROLLBACK_COPY } : {}) });
+    }
+    // STALE-TARGET GUARD (engine arm): the confirm dialog named a version from the dry run above; if the
+    // recorded known-good has moved since, refuse before the token is read rather than deploy a version the
+    // operator did not confirm. Absent expectToVersion = an unconditional rollback, as before.
+    const stale = staleRollbackTarget(expectToVersion, target);
+    if (stale !== null) {
+      if (stale.status === 409) await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "stale-target");
+      await noteUpdateAttempt(scheduler, "rollback-refused");
+      return jsonError(stale.error, stale.status);
     }
     if (!validateDeployToken(token)) {
       // "we tried to roll back at 02:00 and it refused." A rollback refused for want of a deploy
@@ -157,7 +194,7 @@ export async function handleStandaloneRollback(a: RollbackRouteArgs): Promise<Re
     if (accountId === null) {
       await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "account-unmarked");
       await noteUpdateAttempt(scheduler, "rollback-refused");
-      return jsonError("the engine's own Cloudflare account is not marked", 400);
+      return jsonError(ACCOUNT_UNMARKED_DEPLOY_COPY, 400);
     }
     const scriptName = typeof env.WORKER_NAME === "string" && env.WORKER_NAME.trim() !== "" ? env.WORKER_NAME.trim() : "downpipe-engine";
     const driver = makeCfDeployDriver({ token, accountId, scriptName });

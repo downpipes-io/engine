@@ -20,7 +20,7 @@
 import type { AuditEvent } from "../admin/audit.ts";
 import { type PushCursorMeta, SIEM_PUSH_BATCH_CAP, shapeCef, shapeLeef } from "../cron/siem-push-shape.ts";
 import { type PushFormat, SYSLOG_TLS_FORMAT_SET, type SYSLOG_TLS_FORMATS } from "../sched/scheduler-do-base.ts";
-import { canonicaliseBareHost, isInternalSinkHost, screenResolvedSinkHost, WEBHOOK_TIMEOUT_MS } from "./types.ts";
+import { isPlainSyslogHost } from "./syslog-host.ts"; import { canonicaliseBareHost, isInternalSinkHost, screenResolvedSinkHost, WEBHOOK_TIMEOUT_MS } from "./types.ts";
 
 // SiemSyslogSendResult mirrors the http sender's SiemPushSendResult (notify/siem-push-sender.ts) minus the
 // HTTP status (a syslog write has none): ok, plus a coarse failure code on a non-delivery. It carries no
@@ -56,14 +56,14 @@ export type SyslogFailCode =
   | "syslog-format-unsupported" // the configured format is not a syslog MSG shape: nothing was sent (see SyslogFormat)
   | "syslog-socket-cap" // the per-isolate concurrent-socket cap refused the slot
   | "syslog-internal-sink-blocked" // the host classifies as internal/private/loopback/link-local: no socket was opened
-  | "syslog-internal-sink-resolved"; // the host is a name and at least one A/AAAA answer is internal: no socket was opened
+  | "syslog-internal-sink-resolved" | "syslog-host-invalid"; // resolved: the host is a name and at least one A/AAAA answer is internal, no socket was opened; host-invalid: the stored host is not a plain host name or IP literal, nothing was screened, resolved or dialled
 
 // SYSLOG_FAIL_CODES is the runtime allow-list of the closed vocabulary (defence in depth: the drain folds this
 // code into the push trail's `reason`, so only a member may ever reach the pack).
 export const SYSLOG_FAIL_CODES: ReadonlySet<string> = new Set<SyslogFailCode>([
   "syslog-sockets-unsupported", "syslog-tls-untrusted", "syslog-connect-refused", "syslog-write-failed",
   "syslog-timeout-handshake", "syslog-timeout-write", "syslog-timeout-flush", "syslog-shape-failed",
-  "syslog-format-unsupported", "syslog-socket-cap", "syslog-internal-sink-blocked", "syslog-internal-sink-resolved",
+  "syslog-format-unsupported", "syslog-socket-cap", "syslog-internal-sink-blocked", "syslog-internal-sink-resolved", "syslog-host-invalid",
 ]);
 
 // SyslogFormat is the NARROWED format type everything below the entry point takes: an RFC 5424 record's MSG is
@@ -226,7 +226,7 @@ async function safeClose(socket: SyslogSocket): Promise<void> {
 export async function deliverSiemSyslog(host: string, port: number, format: PushFormat, events: AuditEvent[], meta: PushCursorMeta, opts?: { timeoutMs?: number; allowInternalSink?: boolean; fetchImpl?: typeof fetch }): Promise<SiemSyslogSendResult> {
   const capped = events.slice(0, SIEM_PUSH_BATCH_CAP);
   if (capped.length === 0) return { ok: true };
-
+  if (!isPlainSyslogHost(host)) return { ok: false, code: "syslog-host-invalid" }; host = canonicaliseBareHost(host); // THE HOST SCREENED IS THE HOST DIALLED: a non-plain host is refused before any screen, resolve or socket; a plain one is parsed once and that parsed form is what the internal screen, the resolve screen and connect() all use
   // SSRF SCREEN AT SEND TIME, the same isInternalSinkHost classifier the notify webhook, the IdP test and
   // the destination endpoint all use. A stored host of 169.254.169.254 or 10.0.0.5 must never get a real
   // TCP/TLS connection attempt carrying the estate's audit stream, so this screen is the control that stops

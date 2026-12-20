@@ -193,7 +193,7 @@ async function main(): Promise<void> {
     const apply = await measure("r2", MAX, { confirm: true, onExisting: "skip" });
     ok(`a keep-live-keys apply of ${MAX} records is refused`, apply.res.ok === false && typeof apply.res.reason === "string" && apply.res.reason.includes(`in-account limit of ${SKIP}`));
     ok("the refused apply wrote nothing", apply.writes === 0);
-    ok(`the refusal names maxRecords <= ${SKIP} as the bounded route`, typeof apply.res.reason === "string" && apply.res.reason.includes(`maxRecords <= ${SKIP}`));
+    ok(`the refusal names Max records of ${SKIP} or fewer as the bounded route`, typeof apply.res.reason === "string" && apply.res.reason.includes(`Max records of ${SKIP} or fewer`));
     ok(`a keep-live-keys dry run of ${MAX} records is refused the same way`, r2SkipAtMax.res.ok === false && typeof r2SkipAtMax.res.reason === "string" && r2SkipAtMax.res.reason.includes(`in-account limit of ${SKIP}`));
     const windowed = await measure("r2", MAX, { confirm: true, onExisting: "skip", maxRecords: SKIP });
     ok(`a keep-live-keys apply of ${MAX} records with maxRecords ${SKIP} runs as a window`, windowed.res.ok === true && windowed.res.recordsRestored === SKIP && windowed.res.complete === false);

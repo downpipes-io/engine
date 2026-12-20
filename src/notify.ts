@@ -209,6 +209,8 @@ export {
 // The channels/events/routing/delivery layer, from ./notify-routing.ts.
 export type { DeliveryRecord, NotifyHistoryEntry, NotifyRule } from "./notify-routing.ts";
 export {
+  CRITICAL_PEAK_EVENTS,
+  DEFAULT_RULE_EVENTS,
   deliverEmission,
   routeEngineNotification,
   deliverToChannel,

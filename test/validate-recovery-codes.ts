@@ -5,8 +5,8 @@
 //
 // A recovery code is the normal-app account-recovery pattern: an Owner (or any user) who loses their passkey
 // signs in with a single-use recovery code at the sign-in screen and gets a NORMAL signed session, then is
-// prompted to enrol a fresh passkey. It is the ONGOING admin break-glass, distinct from the ADMIN_TOKEN (a
-// one-time bootstrap, then disposed) and from the backup BREAK-GLASS KEY (offline DATA recovery).
+// prompted to enrol a fresh passkey. It is the ONGOING admin break-glass, distinct from the ADMIN_TOKEN (valid
+// until it is disabled or retired) and from the backup BREAK-GLASS KEY (offline DATA recovery).
 //
 // What this proves (the build contract):
 //  - a valid code recovers a session for that email and is then CONSUMED (the same code fails the 2nd time);
@@ -38,6 +38,7 @@ import {
   RECOVERY_CODE_CHARS,
   type RecoveryRecord,
 } from "../src/admin/recovery.ts";
+import { b64urlEncode } from "../src/crypto/bytes.ts";
 import type { Env } from "../src/env.d.ts";
 // The in-memory DO storage double (the subset SchedulerDO uses) is shared across the DO validators.
 import { readFile } from "node:fs/promises";
@@ -590,15 +591,32 @@ async function testRecoveryKeyMigrationEdges(): Promise<void> {
     // Reproduce the PRE-SPLIT storage byte for byte: the hashes were minted under bytes X, the SESSION key
     // record holds X (they were one key), and there is no recovery key record at all. Copying the minting key
     // into the session key record and then removing the recovery record is exactly that state, and it is the
-    // state every existing account is in on the deploy that lands this.
+    // state every existing account is in on the deploy that lands this. A pre-split record carries no
+    // keyProof (the witness is written only under a stored recovery key), so it is removed here too.
     const minted = await storage.get<{ key: string; createdAt: string }>("recoverySigningKey");
     await storage.put("passkeySessionKey", { key: minted!.key, createdAt: minted!.createdAt });
     await storage.delete("recoverySigningKey");
+    const banked = (await storage.get<RecoveryRecord>(`recovery:${OWNER}`))!;
+    delete banked.keyProof;
+    await storage.put(`recovery:${OWNER}`, banked);
     ok("migration: the pre-split state has no recovery key record", (await storage.get("recoverySigningKey")) === undefined);
     ok("migration: a pre-split banked code still verifies (adoption re-hashes nothing)", (await recoverViaRouter(env, OWNER, codes[0]!, "203.0.113.130")).status === 200);
     const adopted = (await storage.get<{ key?: string; adoptedFromSessionKey?: boolean }>("recoverySigningKey")) ?? {};
     const session = (await storage.get<{ key?: string }>("passkeySessionKey")) ?? {};
     ok("migration: the adopted recovery key is the session key's bytes, flagged as adopted", adopted.key === session.key && adopted.adoptedFromSessionKey === true);
+  }
+  // (i-b) A cold account (no recovery key record and no recovery record) gets its own random key, never the
+  // session key's bytes.
+  {
+    const { storage, stub } = makeScheduler();
+    const OWNER = "cold-account@acme.example";
+    await seedRole(storage, OWNER, "owner");
+    await storage.put("passkeySessionKey", { key: b64urlEncode(crypto.getRandomValues(new Uint8Array(32))), createdAt: "2026-06-01T00:00:00.000Z" });
+    await mintCodesFor(stub, OWNER);
+    const rec = (await storage.get<{ key?: string; adoptedFromSessionKey?: boolean }>("recoverySigningKey")) ?? {};
+    const session = (await storage.get<{ key?: string }>("passkeySessionKey")) ?? {};
+    ok("migration: a cold account's recovery key is not the session key's bytes", typeof rec.key === "string" && rec.key !== session.key);
+    ok("migration: a cold account's recovery record is not flagged as adopted", rec.adoptedFromSessionKey === undefined);
   }
   // (ii) RUN TWICE / RUN MANY TIMES: the accessor is idempotent. A present record is NEVER rewritten, so the
   // second (or the twentieth) terminate-all cannot rotate the recovery key out from under the stored hashes.

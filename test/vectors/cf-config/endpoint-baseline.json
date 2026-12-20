@@ -1,7 +1,7 @@
 {
   "_comment": "Drift-guard baseline for engine/src/sources/cf-config-surfaces.ts (test/validate-cf-config-drift.ts). Regenerate after an INTENTIONAL change: node test/validate-cf-config-drift.ts --write-baseline",
-  "surfaceCount": 309,
-  "endpointCount": 447,
+  "surfaceCount": 308,
+  "endpointCount": 444,
   "surfaces": [
     {
       "id": "access-apps",
@@ -1539,11 +1539,6 @@
       "restoreTier": "idempotent"
     },
     {
-      "id": "zt-risk-scoring-behaviors",
-      "scope": "account",
-      "restoreTier": "idempotent"
-    },
-    {
       "id": "zt-risk-scoring-integrations",
       "scope": "account",
       "restoreTier": "ordered"
@@ -1753,7 +1748,6 @@
     "GET /accounts/{}/zerotrust/connectivity_settings",
     "GET /accounts/{}/zerotrust/routes/hostname",
     "GET /accounts/{}/zerotrust/subnets",
-    "GET /accounts/{}/zt_risk_scoring/behaviors",
     "GET /accounts/{}/zt_risk_scoring/integrations",
     "GET /zones/{}",
     "GET /zones/{}/access/apps",
@@ -1911,7 +1905,6 @@
     "PATCH /zones/{}/settings/rum",
     "PATCH /zones/{}/settings/speed_brain",
     "PATCH /zones/{}/settings/ssl_automatic_mode",
-    "PATCH /zones/{}/settings/{}",
     "PATCH /zones/{}/smart_shield",
     "PATCH /zones/{}/ssl/universal/settings",
     "PATCH /zones/{}/waiting_rooms/settings",
@@ -1992,7 +1985,6 @@
     "PUT /zones/{}/page_shield",
     "PUT /zones/{}/page_shield/policies/{}",
     "PUT /zones/{}/pagerules/{}",
-    "PUT /zones/{}/rulesets/{}",
     "PUT /zones/{}/settings/zaraz/config",
     "PUT /zones/{}/spectrum/apps/{}",
     "PUT /zones/{}/url_normalization",

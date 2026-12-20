@@ -24,7 +24,7 @@ No custody, structurally: the engine runs entirely in your own Cloudflare accoun
 
 ## What it backs up
 
-The engine covers the Cloudflare data and configuration layer, not the compute layer. That is eight source types, one of which captures 313 configuration surfaces (118 zone-scoped, 195 account-scoped):
+The engine covers the Cloudflare data and configuration layer, not the compute layer. That is eight source types, one of which captures 308 configuration surfaces (118 zone-scoped, 190 account-scoped):
 
 | Source | Captured | Restore path |
 |--------|----------|--------------|
@@ -32,7 +32,7 @@ The engine covers the Cloudflare data and configuration layer, not the compute l
 | R2 | Objects up to about 3.66 GiB (1.84 GiB with `SLICED_RUNS_DISABLED` set), streamed; a larger object is marked, not silently dropped | In-account restore |
 | D1 | Whole database as resumable row-page records (schema and rows) | Restore into a fresh database |
 | Secrets Store | Secret values, sealed | In-account restore |
-| Cloudflare configuration | 313 zone and account surfaces (DNS, WAF and rulesets, Access and Zero Trust, load balancers, Email Routing, Logpush, Turnstile, Queues, Hyperdrive, Pages projects, Vectorize index config, account members and roles, more) | 60 surfaces write back in-console; all 313 get a diff preview for deliberate re-apply (176 idempotent, 76 ordered, 61 reprovision) |
+| Cloudflare configuration | 308 zone and account surfaces (DNS, WAF and rulesets, Access and Zero Trust, load balancers, Email Routing, Logpush, Turnstile, Queues, Hyperdrive, Pages projects, Vectorize index config, account members and roles, more) | 58 surfaces write back in-console; the 308 split into 174 idempotent, 76 ordered and 58 reprovision for a deliberate re-apply |
 | Workers | Script code, settings, bindings inventory, versions inventory | Backup-with-reprovision: prove everything, redeploy deliberately |
 | Stream | Inventory by default, video bytes by opt-in | Confirmation-gated additive re-upload |
 | Images | Inventory by default, image bytes by opt-in | Confirmation-gated additive re-upload, original ids kept |
@@ -54,11 +54,14 @@ The engine deploys into your own account with Wrangler, once, by the operator; e
 ```bash
 git clone https://github.com/downpipes-io/engine
 cd engine && npm ci
-# optional: edit wrangler.toml (account id, custom domain route, destination binding)
+npx wrangler login
+# required: edit wrangler.toml and set CONSOLE_ORIGIN to your own console's https:// address
+#   CONSOLE_ORIGIN = "https://console.example.com"
+# optional: account id, custom domain route, destination binding
 npm run deploy
 ```
 
-`npm run deploy` needs Node.js 22.18 or later (on the 23 line, 23.6 or later), and stops with a message naming that version on an earlier Node. It generates your keys on this machine. It asks which custody posture to install (break-glass-only is the default) and writes the break-glass private key to `recovery-kit/identity.key` for you to move offline. It also keeps every source you attach from the console; a bare `npx wrangler deploy` drops them. Then pair the console and add sources. The console's in-browser key ceremony is for an engine deployed without keys, and for rotation. The full guided path, including exact `wrangler.toml` wiring and token scopes, is the docs quickstart: [docs.downpipes.io/start-here/quickstart](https://docs.downpipes.io/start-here/quickstart).
+`npm run deploy` needs Node.js 22.18 or later (on the 23 line, 23.6 or later), and stops with a message naming that version on an earlier Node. It also stops, before anything else runs, when `CONSOLE_ORIGIN` in `wrangler.toml` is empty, does not start with `https://`, or is still the address that ships in the file. Next it checks that Wrangler is signed in to Cloudflare, and stops within seconds when it is not. Then it grades this tree before it deploys anything; this preflight takes 5 to 12 minutes. It generates your keys on this machine. It asks which custody posture to install (break-glass-only is the default) and writes the break-glass private key to `recovery-kit/identity.key` for you to move offline. It also keeps every source you attach from the console; a bare `npx wrangler deploy` drops them. For the first Owner account it asks for an emailed set-up link or an admin token. In a deploy with no terminal, pass `--owner-email=<address>` or `--admin-token` (as `npm run deploy -- --admin-token`). With neither flag and no answer piped in, it stops at that step without making a token, and a re-run with one of the flags finishes it. Then pair the console and add sources. The console's in-browser key ceremony is for an engine deployed without keys, and for rotation. The full guided path, including exact `wrangler.toml` wiring and token scopes, is the docs quickstart: [docs.downpipes.io/start-here/quickstart](https://docs.downpipes.io/start-here/quickstart).
 
 This repository ships one Wrangler config, `wrangler.toml`: edit it and deploy from it for your engine.
 

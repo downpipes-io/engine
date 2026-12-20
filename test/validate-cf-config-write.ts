@@ -11,7 +11,7 @@
 // The CfApi is an IN-MEMORY double (no network, no fetch). Run: node test/validate-cf-config-write.ts.
 
 import { surfaceById, type CfApi, type CfPage } from "../src/sources/cf-config-surfaces.ts";
-import { writeListSpec } from "../src/sources/cf-config-write.ts";
+import { writeListSpec, writeRulesets } from "../src/sources/cf-config-write.ts";
 import { jsonEqual, naturalKey, SKIP_IN_DIFF } from "../src/sources/cf-config-shared.ts";
 import { writeSingleSetting } from "../src/sources/cf-config-write-settings.ts";
 import { diffConfig } from "../src/sources/cf-config-diff.ts";
@@ -306,8 +306,8 @@ console.log("-- rulesets write(): a changed phase ruleset -> PUT/{id} { rules } 
   };
   // Snapshot ruleset: same phase, but one rule's expression changed -> PUT /rulesets/rs-http { rules }.
   const snapshot = [{ id: "rs-http", phase: "http_request_firewall_custom", rules: [{ id: "r1", action: "block", expression: "ip.src eq 9.9.9.9" }] }];
-  const res = await surfaceById("rulesets")!.write!(api, IDS, snapshot, { dryRun: false });
-  ok("rulesets has a write()", typeof surfaceById("rulesets")!.write === "function");
+  const res = await writeRulesets("zone")(api, IDS, snapshot, { dryRun: false });
+  ok("the zone rulesets writer is a function", typeof writeRulesets("zone") === "function");
   const put = sent.find((s) => s.method === "PUT");
   ok("the changed ruleset's RULES are replaced via PUT /rulesets/{id} (its own idempotent unit)", !!put && put.path === "/zones/zone/rulesets/rs-http");
   ok("the PUT body is { rules } only (not the whole account/zone)", !!put && Array.isArray((put.body as { rules?: unknown }).rules) && Object.keys(put.body as object).join(",") === "rules");
@@ -346,7 +346,7 @@ console.log("-- rulesets write(): a live rule the snapshot lacks is NAMED and RE
     send: async (method, path, body) => { sent.push({ method, path, body }); return {}; },
   };
   const snapshot = [{ id: "rs-http", phase: "http_request_firewall_custom", rules: [{ id: "r1", action: "block", expression: "ip.src eq 1.2.3.4", description: "snapshot has this one" }] }];
-  const res = await surfaceById("rulesets")!.write!(api, IDS, snapshot, { dryRun: false });
+  const res = await writeRulesets("zone")(api, IDS, snapshot, { dryRun: false });
 
   ok("NO PUT is issued: a live-only rule blocks the apply rather than being deleted", sent.every((x) => x.method !== "PUT"));
   ok("applied is 0", res.applied === 0);
@@ -489,7 +489,7 @@ console.log("-- rulesets write(): an identical snapshot is a clean no-op --");
     },
     send: async (method, path, body) => { sent.push({ method, path, body }); return {}; },
   };
-  const res = await surfaceById("rulesets")!.write!(api, IDS, [{ id: "rs-http", phase: "http_request_firewall_custom", rules }], { dryRun: false });
+  const res = await writeRulesets("zone")(api, IDS, [{ id: "rs-http", phase: "http_request_firewall_custom", rules }], { dryRun: false });
   ok("no PUT, no changes, no skips when live already matches the snapshot", sent.length === 0 && res.changes.length === 0 && res.skipped.length === 0);
 
   // unchanged ruleset -> no PUT.
@@ -501,7 +501,7 @@ console.log("-- rulesets write(): an identical snapshot is a clean no-op --");
   };
   // identical rules (server-stamped version aside) -> skip.
   const same = [{ id: "rs-http", phase: "http_request_firewall_custom", rules: [{ id: "r1", action: "block", expression: "ip.src eq 1.2.3.4" }] }];
-  const res2 = await surfaceById("rulesets")!.write!(api2, IDS, same, { dryRun: false });
+  const res2 = await writeRulesets("zone")(api2, IDS, same, { dryRun: false });
   ok("an UNCHANGED ruleset writes nothing (idempotent skip)", sent2.length === 0 && res2.applied === 0 && res2.changes.length === 0);
 
   // a snapshot ruleset for a phase that is NOT live -> reported, but NEVER blind-created.
@@ -512,7 +512,7 @@ console.log("-- rulesets write(): an identical snapshot is a clean no-op --");
     send: async (method, path, body) => { sent3.push({ method, path, body }); return {}; },
   };
   const orphan = [{ id: "rs-x", phase: "http_ratelimit", rules: [{ action: "block", expression: "true" }] }];
-  const res3 = await surfaceById("rulesets")!.write!(api3, IDS, orphan, { dryRun: false });
+  const res3 = await writeRulesets("zone")(api3, IDS, orphan, { dryRun: false });
   ok("a phase with no live ruleset is reported as an add but NEVER blind-created (skipped)", sent3.length === 0 && res3.changes.some((c) => c.action === "add") && res3.skipped.length === 1);
 }
 
@@ -567,7 +567,8 @@ console.log("-- every surface that HAS a write() is gated restoreTier === 'idemp
 {
   const { CF_CONFIG_SURFACES } = await import("../src/sources/cf-config-surfaces.ts");
   const withWrite = CF_CONFIG_SURFACES.filter((s) => typeof s.write === "function");
-  ok("at least DNS, rulesets, account-rulesets, page-rules, firewall-access-rules have a write()", ["dns", "rulesets", "account-rulesets", "page-rules", "firewall-access-rules"].every((id) => withWrite.some((s) => s.id === id)));
+  ok("at least DNS, account-rulesets, page-rules, firewall-access-rules have a write()", ["dns", "account-rulesets", "page-rules", "firewall-access-rules"].every((id) => withWrite.some((s) => s.id === id)));
+  ok("zone-settings and zone rulesets are captured, not restorable: no write(), with the reason the plan gives", ["zone-settings", "rulesets"].every((id) => { const s = surfaceById(id)!; return s.write === undefined && /replay via the Cloudflare API from the verified snapshot/.test(s.capturedNotRestorable ?? ""); }));
   ok("EVERY surface with a write() is restoreTier idempotent (never ordered/reprovision)", withWrite.every((s) => s.restoreTier === "idempotent"));
 }
 

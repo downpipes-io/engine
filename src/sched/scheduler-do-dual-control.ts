@@ -65,7 +65,14 @@ export function DualControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       if (proposedBy === null) {
         throw new Error("dual control requires an attributable identity; the bare-token fallback cannot propose an owner action");
       }
-      const proposedBySubject = caller ? caller.subject : null;
+      // Stored in the form authority keys on (normaliseSubject: outer whitespace trimmed), so the maker and
+      // checker subjects are compared like for like.
+      const proposedBySubject = caller ? this.normaliseSubject(caller.subject) : null;
+      // A subject normaliseSubject rejects is refused here: storing null would drop the maker != checker
+      // comparison to the email floor alone, which a second identity under another email walks around.
+      if (proposedBySubject === null) {
+        throw new Error("dual control requires an attributable identity; the proposer's subject is missing or unusable");
+      }
       const proposedByGroups = caller ? caller.groups : [];
       const routerExecuted = isRouterExecutedOwnerAction(kind);
       const actionHash = await ownerActionHash(kind, params, routerExecuted, proposedBy, proposedBySubject, proposedByGroups);
@@ -676,7 +683,10 @@ export function DualControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       if (proposedBy === null) {
         throw new Error("dual control requires an attributable identity; the bare-token fallback cannot propose an owner action");
       }
-      const proposedBySubject = caller ? caller.subject : null;
+      const proposedBySubject = caller ? this.normaliseSubject(caller.subject) : null;
+      if (proposedBySubject === null) {
+        throw new Error("dual control requires an attributable identity; the proposer's subject is missing or unusable");
+      }
       const proposedByGroups = caller ? caller.groups : [];
       const actionHash = await ownerActionHash(kind, req.params, true, proposedBy, proposedBySubject, proposedByGroups);
       // Is there already an ARMED approval for THIS exact action (same hash) that is usable (not expired,

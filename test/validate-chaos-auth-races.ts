@@ -10,7 +10,7 @@ let pass = 0, fail = 0;
 const ok = (d: string, c: boolean) => { console.log(`  ${c ? "ok  " : "FAIL"} ${d}`); c ? pass++ : fail++; };
 
 const { ctx } = await buildContext();
-const { call, dp, listDownpipes, setGate, ageChange } = ctx;
+const { call, dp, listDownpipes, setGate, ageChange, readLog } = ctx;
 await setGate(OWNER, true); // arm dual-control so a mutation queues a pending change instead of applying
 
 console.log("AUTH RACE 1: two distinct approvers approve the SAME pending change concurrently");
@@ -30,11 +30,29 @@ console.log("AUTH RACE 1: two distinct approvers approve the SAME pending change
   ok("the change applied EXACTLY ONCE (one dp_race1 downpipe, never two -- idempotent, no double-apply)", (await listDownpipes()).filter((d) => d.config.id === "dp_race1").length === 1);
 }
 
-console.log("AUTH RACE 2: the MAKER races a distinct checker to approve the maker's own change");
-{
-  const q = await call(OPERATOR, "POST", "/admin/downpipes", dp("dp_race2", "race2"));
+// The maker's self-approve is refused in EVERY order, but the refusal body depends on the order: canApproveChange
+// checks the change's status before the approver's identity, so a maker call that reads the record after the
+// checker applied it is answered "already applied", and one that reads it while still pending is answered
+// "cannot approve your own change". The racing case cannot pick the order, so it asserts what holds in every
+// order; two FIXED orders (awaits, not timing) assert each body, so neither branch is ever skipped.
+// An applied change leaves the pending inbox, so the approver is read from the audit log: every successful
+// config-change-approve event for the id, with the approver the engine recorded.
+const approversOf = async (id: string): Promise<string[]> => {
+  const { events } = await readLog();
+  return events
+    .filter((e) => e.action === "config-change-approve" && e.outcome === "success" && (e.target as { id?: string }).id === id)
+    .map((e) => String((e.target as { approverEmail?: string }).approverEmail));
+};
+const propose = async (dpId: string, name: string): Promise<string> => {
+  const q = await call(OPERATOR, "POST", "/admin/downpipes", dp(dpId, name));
   const id = ((await q.json()) as { id: string }).id;
   ageChange(id);
+  return id;
+};
+
+console.log("AUTH RACE 2: the MAKER races a distinct checker to approve the maker's own change");
+{
+  const id = await propose("dp_race2", "race2");
   const [maker, checker] = await Promise.all([
     call(OPERATOR, "POST", `/admin/config/changes/${id}/approve`),   // maker == checker -> MUST be refused
     call(OPERATOR2, "POST", `/admin/config/changes/${id}/approve`),  // distinct checker -> may apply
@@ -42,10 +60,39 @@ console.log("AUTH RACE 2: the MAKER races a distinct checker to approve the make
   // RACE 1 names a 5xx as "the real bug" and checks for it; this race never read either status code, so a
   // crash on the maker's self-approve satisfied ">= 400" and banked as a policy refusal. Both codes are read.
   ok(`no 5xx under the maker/checker race (codes ${maker.status},${checker.status})`, maker.status < 500 && checker.status < 500);
-  // The maker is refused by the maker != checker rule itself. A refusal for another reason (the checker won the
-  // race and the change is already applied, a dwell refusal) would also be a 4xx and would prove nothing here.
-  ok("the maker's self-approve is REFUSED even under the race (maker != checker holds)", maker.status === 400 && /cannot approve your own change/.test(await maker.text()));
+  // Order-independent: whichever call read first, the maker is never answered 200 and never becomes the approver.
+  ok(`the maker never gets 200 in either order (code ${maker.status})`, maker.status >= 400 && maker.status < 500);
+  const approvers = await approversOf(id);
+  ok(`the change's only approver is the checker, never its proposer (${approvers.join(",")})`, approvers.length === 1 && approvers[0] === OPERATOR2);
   ok("the distinct checker applied it exactly once", (await listDownpipes()).filter((d) => d.config.id === "dp_race2").length === 1);
+}
+
+console.log("AUTH RACE 2a: FIXED order, the maker reads BEFORE the checker applies (the maker != checker rule itself refuses)");
+{
+  const id = await propose("dp_race2a", "race2a");
+  const maker = await call(OPERATOR, "POST", `/admin/config/changes/${id}/approve`);  // awaited: the record is still pending
+  const makerBody = await maker.text();
+  ok(`the maker's self-approve is refused 400 (code ${maker.status})`, maker.status === 400);
+  ok("the refusal is the maker != checker rule (cannot approve your own change)", /cannot approve your own change/.test(makerBody));
+  const checker = await call(OPERATOR2, "POST", `/admin/config/changes/${id}/approve`);  // only now does the checker apply
+  ok(`the distinct checker then applies it (code ${checker.status})`, checker.status === 200);
+  const approvers = await approversOf(id);
+  ok(`the change's only approver is the checker, never its proposer (${approvers.join(",")})`, approvers.length === 1 && approvers[0] === OPERATOR2);
+  ok("applied exactly once", (await listDownpipes()).filter((d) => d.config.id === "dp_race2a").length === 1);
+}
+
+console.log("AUTH RACE 2b: FIXED order, the checker applies FIRST, then the maker's self-approve is refused as already applied");
+{
+  const id = await propose("dp_race2b", "race2b");
+  const checker = await call(OPERATOR2, "POST", `/admin/config/changes/${id}/approve`);  // awaited: applied before the maker reads
+  ok(`the distinct checker applies it (code ${checker.status})`, checker.status === 200);
+  const maker = await call(OPERATOR, "POST", `/admin/config/changes/${id}/approve`);
+  const makerBody = await maker.text();
+  ok(`the maker gets a 4xx refusal, never 200 (code ${maker.status})`, maker.status >= 400 && maker.status < 500);
+  ok("the refusal says the change is already applied", /already applied/.test(makerBody));
+  const approvers = await approversOf(id);
+  ok(`the change's only approver is the checker, never its proposer (${approvers.join(",")})`, approvers.length === 1 && approvers[0] === OPERATOR2);
+  ok("applied exactly once", (await listDownpipes()).filter((d) => d.config.id === "dp_race2b").length === 1);
 }
 
 console.log("AUTH RACE 3: double-apply attempt -- approve, then a concurrent re-approve of the SAME id");

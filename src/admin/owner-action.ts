@@ -55,13 +55,13 @@
 // applies to a given release. normaliseRiskClass makes an absent or unknown class default to migration, so
 // the failure direction is toward gating.
 //
-// Node 25 strip-types compatible: no enums, no parameter properties, explicit declarations only.
-// TypeScript 6 + exactOptionalPropertyTypes: every optional key is included only when it carries a value.
+// Node 25 strip-types compatible: no enums, no parameter properties, explicit declarations only. TypeScript 6 + exactOptionalPropertyTypes: every optional key is included only when it carries a value.
 
 import { hexEncode } from "../crypto/bytes.ts";
 import { sha384 } from "../crypto/primitives.ts";
 import { canonicalJSON } from "../format/canonjson.ts";
 import { APPROVAL_MIN_DWELL_MS, approvalDwellRefusal, type GovernanceDecision } from "./approvals.ts";
+import { canonicalSubject, sameEmail, sameSubject } from "./dual-control-identity.ts";
 
 // OwnerActionKind is the CLOSED set of high-blast-radius owner operations the gate covers. Each is an act a
 // single compromised/coerced owner could use to STEAL data (repoint/exfiltrate, hand out an account-read CF
@@ -459,11 +459,15 @@ export function canApproveOwnerAction(
   // Maker != checker on the subject axis (primary): a self-approval is refused even across an email change,
   // exactly as restore + config dual control compare subjects. proposedBySubject is non-null for any action
   // proposed after the subject re-key; a null (legacy) value falls through to the email floor below.
-  if (record.proposedBySubject !== null && approverSubject === record.proposedBySubject) {
+  // Both sides are compared in one canonical form (outer whitespace trimmed), so an old record that holds a
+  // raw subject is still matched.
+  if (record.proposedBySubject !== null && approverSubject !== null && sameSubject(approverSubject, record.proposedBySubject)) {
     return { ok: false, reason: "cannot approve your own action", reasonCode: "self-approval" };
   }
-  // Email floor (belt-and-suspenders): also refuse a same-display-email self-approval.
-  if (approverEmail === record.proposedBy) {
+  // Email floor (belt-and-suspenders): also refuse a same-display-email self-approval. Both sides are compared
+  // in one canonical form (trimmed, lowercased, Unicode NFC), because one person under two subjects can
+  // present the address spelled differently.
+  if (sameEmail(approverEmail, record.proposedBy)) {
     return { ok: false, reason: "cannot approve your own action", reasonCode: "self-approval" };
   }
   if (!approverIsOwner) {
@@ -501,7 +505,7 @@ export function isArmedOwnerAction(record: PendingOwnerAction | null, now: numbe
   if (record === null) return false;
   if (effectiveOwnerActionStatus(record, now) !== "approved") return false;
   if (!record.approverSubject) return false;
-  if (record.approverSubject === record.proposedBySubject) return false; // maker != checker (by subject)
+  if (sameSubject(record.approverSubject, record.proposedBySubject)) return false; // maker != checker (by canonical subject)
   return true;
 }
 
@@ -701,5 +705,8 @@ export function ownerActionParamsScrubbed(record: PendingOwnerAction): boolean {
 // (callerIsOwner); it never matches a proposer subject. (Mirrors canRequesterSee for restore.)
 export function canRequesterSeeOwnerAction(record: PendingOwnerAction, callerSubject: string | null, callerIsOwner: boolean): boolean {
   if (callerIsOwner) return true;
-  return callerSubject !== null && record.proposedBySubject === callerSubject;
+  // Both sides in the one comparison form. An empty or damaged side never names a proposer, so two damaged
+  // sides do not match.
+  const proposer = canonicalSubject(record.proposedBySubject);
+  return callerSubject !== null && proposer !== "" && proposer === canonicalSubject(callerSubject);
 }

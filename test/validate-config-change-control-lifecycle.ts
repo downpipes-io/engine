@@ -256,6 +256,59 @@ export async function runLifecycle(ctx: Ctx): Promise<void> {
   }
 
   // ===========================================================================================
+  // PROOF 11b: maker != checker holds when the same person presents a differently spelled identity
+  // ===========================================================================================
+  {
+    // One person with group-mapped write authority. Each sign-in method hands the engine the identity as its
+    // provider spelled it: a subject with outer whitespace, or an email in another case. Neither may let the
+    // person approve their own change.
+    await setGate(OWNER, false);
+    await call(OWNER, "POST", "/admin/group-roles", { group: "b687-writers", role: "operator" });
+    await setGate(OWNER, true);
+    const caller = (email: string, subject: string): Caller => ({ method: "access", email, subject, role: "viewer", groups: ["b687-writers"] });
+    const propose = async (c: Caller, id: string): Promise<string> => {
+      const r = await sched.stub.fetch("https://scheduler.internal/downpipes", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-downpipe-caller": encodeCaller(c) },
+        body: JSON.stringify(dp(id, id)),
+      });
+      return ((await r.json()) as { id: string }).id;
+    };
+    const approve = (c: Caller, id: string): Promise<Response> =>
+      sched.stub.fetch("https://scheduler.internal/config/changes/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-downpipe-caller": encodeCaller(c) },
+        body: JSON.stringify({ id }),
+      });
+    const refusedAsSelf = async (r: Response): Promise<boolean> => r.status === 400 && /cannot approve your own change/.test(((await r.json()) as { error?: string }).error ?? "");
+
+    const wsMaker = caller("ws-one@acme.example", "https://acme.example|b687-ws ");
+    const wsChecker = caller("ws-two@acme.example", "https://acme.example|b687-ws");
+    const caseMaker = caller("Same.Person@Acme.example", "https://acme.example|b687-first");
+    const caseChecker = caller("same.person@acme.example", "https://acme.example|b687-second");
+    const legacyMaker = caller("legacy-one@acme.example", "https://acme.example|b687-legacy");
+    const legacyChecker = caller("legacy-two@acme.example", "https://acme.example|b687-legacy");
+    const otherChecker = caller("someone.else@acme.example", "https://acme.example|b687-other");
+
+    const wsId = await propose(wsMaker, "dp_b687_ws");
+    const caseId = await propose(caseMaker, "dp_b687_case");
+    const legacyId = await propose(legacyMaker, "dp_b687_legacy");
+    const otherId = await propose(caseMaker, "dp_b687_other");
+    ok("the stored proposer subject is the trimmed form", sched.storage.rawGet<PendingConfigChange>("configchange:" + wsId)?.proposedBySubject === "https://acme.example|b687-ws");
+    // An old record holds the raw subject; the comparison trims it on read.
+    const legacyRec = sched.storage.rawGet<PendingConfigChange>("configchange:" + legacyId)!;
+    sched.storage.rawPut("configchange:" + legacyId, { ...legacyRec, proposedBySubject: "  https://acme.example|b687-legacy " });
+    for (const id of [wsId, caseId, legacyId, otherId]) ageChange(id);
+
+    ok("a subject with outer whitespace cannot self-approve (refused as self-approval)", await refusedAsSelf(await approve(wsChecker, wsId)));
+    ok("the same person under a second subject with a case-differing email cannot self-approve", await refusedAsSelf(await approve(caseChecker, caseId)));
+    ok("an old record holding a raw subject still refuses a self-approval", await refusedAsSelf(await approve(legacyChecker, legacyId)));
+    ok("none of the refused changes applied", !(await listDownpipes()).some((d) => ["dp_b687_ws", "dp_b687_case", "dp_b687_legacy"].includes(d.config.id)));
+    const otherOk = await approve(otherChecker, otherId);
+    ok("a different person still approves (200)", otherOk.status === 200 && (await listDownpipes()).some((d) => d.config.id === "dp_b687_other"));
+  }
+
+  // ===========================================================================================
   // PROOF 12: gate-on across a NON-downpipe family (posture risk-accept) + bare-token cannot propose
   // ===========================================================================================
   {

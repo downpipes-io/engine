@@ -13,6 +13,7 @@ import { mlkemKeygen } from "../src/crypto/pq.ts";
 import { buildArchive, type RecipientEntry, type Signer } from "../src/format/writer.ts";
 import { loadSigner } from "../src/keys-env.ts";
 import { runRestore } from "../src/admin/restore.ts";
+import { inAccountTooLargeReason, inAccountWindow, windowSkippedReason } from "../src/admin/restore-sinks.ts";
 import { restorePlanHash } from "../src/admin/approvals.ts";
 import { D1Source, D1_PAGE_BYTE_LIMIT } from "../src/sources/d1.ts";
 import { D1RestoreSink } from "../src/dest/restore-sink.ts";
@@ -601,6 +602,15 @@ async function proveWindowedD1AllOrNothing(ctx: Omit<D1RestoreCtx, "recs" | "r2"
   // OLD message ("re-run with a higher maxRecords or recover the full run offline") said none of that.
   ok("the apply (window) marker steers the D1 OFFLINE with the not-resumable honesty", appliedMarker !== undefined && /not resumable/i.test(appliedMarker.reason) && /not partially applied/i.test(appliedMarker.reason) && /offline with the downpipe CLI/i.test(appliedMarker.reason));
 
+  // The whole scope (5 records) fits the in-account limit of 200, so the database was left out only by Max
+  // records: the marker names the re-run without Max records, which restores it whole in the account, and does
+  // not send it offline as the only route.
+  const fitMarker = `windowed restore: ${recs.length} record(s) beyond Max records were not restored. A D1 database that did not fully fit the window was NOT partially applied (an in-account D1 restore is not resumable). The ${recs.length} records in scope fit the in-account limit of 200, so re-run without Max records to restore it whole, or recover the full run offline with the downpipe CLI.`;
+  ok("the apply (window) marker for a database that fits unwindowed names the re-run without Max records", appliedMarker !== undefined && appliedMarker.reason === fitMarker);
+  // A database that does NOT fit the limit unwindowed keeps the offline-only sentence.
+  const bigMarker = windowSkippedReason(300, 250, 400, 200);
+  ok("the (window) marker for a database that cannot fit unwindowed is the exact offline sentence, naming the include-prefix route for the KV, R2, cf-config and media remainder", bigMarker === `windowed restore: 300 record(s) beyond Max records were not restored. A D1 database that did not fully fit the window was NOT partially applied (an in-account D1 restore is not resumable); recover the full run offline with the downpipe CLI. Any remaining KV, R2, cf-config or media records can be restored with include prefixes that each select at most 200 records.`);
+
   // THE CORRUPTION IS GONE: because the windowed cut wrote NOTHING, the target is still fresh, so a later
   // FULL restore (no maxRecords) into the SAME target succeeds end to end. The OLD code would have left a
   // header-only DB here, and this full restore's requireFreshTarget would throw "target is not empty".
@@ -613,7 +623,7 @@ async function proveWindowedD1AllOrNothing(ctx: Omit<D1RestoreCtx, "recs" | "r2"
   const dryDb = new MockD1();
   const dry = (await runRestore(envWith(dryDb, r2), { runId: D1_RUN, maxRecords: CUT })) as RestorePlan;
   const dryMarker = dry.skipped.find((s) => s.name === "(window)");
-  ok("the DRY-RUN is honestly partial and steers the D1 offline with the not-resumable honesty", dry.windowed === true && dry.complete === false && dryMarker !== undefined && /not resumable/i.test(dryMarker.reason) && /offline with the downpipe CLI/i.test(dryMarker.reason));
+  ok("the DRY-RUN is honestly partial and carries the same marker as the apply, with the not-resumable honesty", dry.windowed === true && dry.complete === false && dryMarker !== undefined && dryMarker.reason === fitMarker && /not resumable/i.test(dryMarker.reason) && /offline with the downpipe CLI/i.test(dryMarker.reason));
   ok("the cut DRY-RUN decoded NOTHING into the target (no partial-D1 plan)", dryDb.tables.size === 0 && dryDb.batches === 0);
 
   // A window that FITS the whole D1 still applies it normally (the fix only changes the cut case). maxRecords
@@ -621,6 +631,267 @@ async function proveWindowedD1AllOrNothing(ctx: Omit<D1RestoreCtx, "recs" | "r2"
   const fitDb = new MockD1();
   const fit = (await runRestore(envWith(fitDb, r2), { runId: D1_RUN, confirm: true, maxRecords: recs.length })) as RestoreResult;
   ok("a window that FITS the whole D1 applies it normally (complete, all rows)", fit.ok === true && fit.complete === true && fit.recordsRestored === recs.length && fitDb.tables.get("users")!.rows.length === 6);
+}
+
+// ---- PROOF 12b (oversize D1 refusal): a D1 database with more records than the in-account limit, and a
+// d1Tables request over the limit, are refused before any write, and the refusal sends the database OFFLINE.
+// It never offers an include-prefix split for the database: a d1Tables request ignores include prefixes,
+// and a split database would be applied in parts with no fresh-target check on its row pages. ----
+async function proveOversizeD1Refusal(ctx: Omit<D1RestoreCtx, "recs" | "r2">): Promise<void> {
+  const { signer, recipients, envWith } = ctx;
+  // One row per page: header + 205 users row pages + 1 products row page + schema = 208 records, over the
+  // limit of 200. The users-only d1Tables selection below is 207 of them (header + 205 row pages + schema).
+  const ROWS = 205;
+  const U = 'CREATE TABLE "users" (id INTEGER PRIMARY KEY, name TEXT)';
+  const P = 'CREATE TABLE "products" (id INTEGER PRIMARY KEY, title TEXT)';
+  const build = (): MockD1 => {
+    const db = new MockD1();
+    db.seedTable("users", U, ["id", "name"], Array.from({ length: ROWS }, (_, i) => [i + 1, `u${i}`]));
+    db.seedTable("products", P, ["id", "title"], [[1, "widget"]]);
+    return db;
+  };
+  const BIG_RUN = "01ARZ3NDEKTSV4RRFFQ69G5BD1";
+  const { records: recs } = await collectCrawl(new D1Source(build() as unknown as D1Database, DB_NAME, D1_PAGE_BYTE_LIMIT, 1).crawlFrom({ include: [], exclude: [] }, null));
+  ok("the oversize fixture is one D1 database over the limit of 200", recs.length > 200);
+  ok("the oversize fixture holds 208 records (header + 205 users row pages + 1 products row page + schema)", recs.length === ROWS + 3);
+  const r2 = await sealAndStore(recs, signer, recipients, BIG_RUN, "dp_d1_oversize");
+  const noSplit = (reason: string): boolean => !/split it with include prefixes into requests/.test(reason) && !/A request with Max records of/.test(reason);
+
+  // Whole run: the one database alone holds more than the limit.
+  const dryDb = new MockD1();
+  const dry = (await runRestore(envWith(dryDb, r2), { runId: BIG_RUN })) as RestorePlan;
+  const dryReason = dry.reason ?? "";
+  ok("an oversize D1 dry-run is refused and names the true count", dry.ok === false && dry.plannedWrites === 0 && dryReason.includes(`covers ${recs.length} records, more than the in-account limit of 200`));
+  ok("the oversize D1 refusal names the database and its record count as in-scope records, not as the database size", dryReason.includes(`the D1 database ${DB_NAME} has ${recs.length} records in scope, more than the limit of 200 for one request`) && !/alone holds/.test(dryReason));
+  ok("the oversize D1 refusal sends the database offline and forbids a split", /A D1 database is restored whole or not at all in the account, so do not split it across include prefixes: recover the full run offline with the downpipe CLI/.test(dryReason) && noSplit(dryReason));
+  ok("the oversize D1 refusal keeps the include route for other records only with the database left out", /include prefixes that leave that database out and each select at most 200 records/.test(dryReason));
+  ok("a database over 200 records is not offered a request that does not keep live keys", !/does not keep live keys/.test(dryReason));
+  const applyDb = new MockD1();
+  const applied = (await runRestore(envWith(applyDb, r2), { runId: BIG_RUN, confirm: true })) as RestoreResult;
+  ok("an oversize D1 apply is refused with the same reason and writes nothing", applied.ok === false && applied.recordsRestored === 0 && applied.reason === dryReason && applyDb.tables.size === 0 && applyDb.batches === 0);
+
+  // d1Tables over the limit: the selection holds the header, 205 users row pages and the schema.
+  const subDb = new MockD1();
+  const sub = (await runRestore(envWith(subDb, r2), { runId: BIG_RUN, d1Tables: { database: DB_NAME, tables: ["users"] } })) as RestorePlan;
+  const subReason = sub.reason ?? "";
+  ok("an oversize d1Tables dry-run is refused before any write", sub.ok === false && sub.plannedWrites === 0 && /more than the in-account limit of 200/.test(subReason));
+  ok("the oversize d1Tables refusal says include prefixes do not apply and sends it offline", /a D1 table selection is applied in one request into a fresh target, and include prefixes do not apply to it, so it cannot be split across requests: recover the full run offline with the downpipe CLI/.test(subReason) && !/one database whole/.test(subReason) && noSplit(subReason));
+  const subApplyDb = new MockD1();
+  const subApplied = (await runRestore(envWith(subApplyDb, r2), { runId: BIG_RUN, confirm: true, d1Tables: { database: DB_NAME, tables: ["users"] } })) as RestoreResult;
+  ok("an oversize d1Tables apply is refused with the same reason and writes nothing", subApplied.ok === false && subApplied.recordsRestored === 0 && subApplied.reason === subReason && subApplyDb.tables.size === 0 && subApplyDb.batches === 0);
+
+  // A d1Tables selection that fits the limit (products: header + 1 row page + schema) still plans normally.
+  const fits = (await runRestore(envWith(new MockD1(), r2), { runId: BIG_RUN, d1Tables: { database: DB_NAME, tables: ["products"] } })) as RestorePlan;
+  ok("a d1Tables selection under the limit is not refused", fits.ok === true && fits.plannedWrites === 3);
+}
+
+// ---- PROOF 12c (B-643, split D1 refused): include prefixes that cut a D1 database (its header in one request,
+// its row pages in another) would apply it in parts, and a row-page request runs no fresh-target check. Such a
+// request is refused up front, on the dry run and the apply, and writes nothing. A prefix that takes the whole
+// database, or leaves it out, is unaffected. A mid-run write fault in a whole-database apply still reports the
+// partial-apply reason. ----
+async function proveSplitD1Refused(ctx: Omit<D1RestoreCtx, "recs" | "r2">): Promise<void> {
+  const { signer, recipients, envWith } = ctx;
+  const U = 'CREATE TABLE "users" (id INTEGER PRIMARY KEY, name TEXT)';
+  const build = (): MockD1 => {
+    const db = new MockD1();
+    db.seedTable("users", U, ["id", "name"], [[1, "a"], [2, "b"], [3, "c"], [4, "d"]]);
+    return db;
+  };
+  const SPLIT_RUN = "01ARZ3NDEKTSV4RRFFQ69G5SP1";
+  const { records: recs } = await collectCrawl(new D1Source(build() as unknown as D1Database, DB_NAME, D1_PAGE_BYTE_LIMIT, 2).crawlFrom({ include: [], exclude: [] }, null));
+  ok("the split fixture is one D1 database of several records (header + row pages + schema)", recs.length >= 4);
+  const r2 = await sealAndStore(recs, signer, recipients, SPLIT_RUN, "dp_d1_split");
+  const header = `${DB_NAME}/00-header`;
+  const rowsPrefix = `${DB_NAME}/10-rows/`;
+
+  // A request that takes only the header: the CREATE would land and the rows would arrive in a later request.
+  const headerOnlyDb = new MockD1();
+  const headerOnly = (await runRestore(envWith(headerOnlyDb, r2), { runId: SPLIT_RUN, confirm: true, include: [header] })) as RestoreResult;
+  ok("a header-only include is refused and writes nothing", headerOnly.ok === false && headerOnly.recordsRestored === 0 && headerOnlyDb.tables.size === 0 && headerOnlyDb.batches === 0);
+  ok("the refusal names the database, says it is applied whole or not at all, and points to the offline CLI", (headerOnly.reason ?? "").includes(DB_NAME) && /restored whole or not at all/.test(headerOnly.reason ?? "") && /offline with the downpipe CLI/.test(headerOnly.reason ?? ""));
+
+  // The later request: only the row pages, against a target a header request already created. Refused too.
+  const rowsOnlyDb = new MockD1();
+  const rowsOnly = (await runRestore(envWith(rowsOnlyDb, r2), { runId: SPLIT_RUN, confirm: true, include: [rowsPrefix] })) as RestoreResult;
+  ok("a row-pages-only include is refused and writes nothing", rowsOnly.ok === false && rowsOnly.recordsRestored === 0 && rowsOnlyDb.tables.size === 0 && rowsOnlyDb.batches === 0);
+
+  // The dry run refuses the same request with the same reason, so the plan never promises it.
+  const dry = (await runRestore(envWith(new MockD1(), r2), { runId: SPLIT_RUN, include: [header] })) as RestorePlan;
+  ok("the dry-run refuses the split with the same reason and plans no write", dry.ok === false && dry.plannedWrites === 0 && dry.reason === headerOnly.reason);
+
+  // An exclude that drops the schema record cuts the database as well.
+  const exclDb = new MockD1();
+  const excl = (await runRestore(envWith(exclDb, r2), { runId: SPLIT_RUN, confirm: true, exclude: [`${DB_NAME}/20-schema`] })) as RestoreResult;
+  ok("an exclude that drops part of the database is refused and writes nothing", excl.ok === false && excl.recordsRestored === 0 && exclDb.tables.size === 0 && exclDb.batches === 0);
+
+  // The whole database by prefix still restores, and a prefix that leaves it out is not refused.
+  const wholeDb = new MockD1();
+  const whole = (await runRestore(envWith(wholeDb, r2), { runId: SPLIT_RUN, confirm: true, include: [`${DB_NAME}/`] })) as RestoreResult;
+  ok("an include that takes the whole database restores it", whole.ok === true && whole.recordsRestored === recs.length && wholeDb.tables.get("users")!.rows.length === 4);
+  const outDry = (await runRestore(envWith(new MockD1(), r2), { runId: SPLIT_RUN, include: ["no-such-prefix/"] })) as RestorePlan;
+  ok("an include that leaves the database out is not refused as a split", !/restored whole or not at all/.test(outDry.reason ?? ""));
+
+  // A mid-run write fault in a whole-database apply is reported as a partial apply, not as success.
+  const faultDb = new MockD1();
+  const realBatch = faultDb.batch.bind(faultDb);
+  let calls = 0;
+  faultDb.batch = async (stmts: MockStmt[]): Promise<unknown[]> => {
+    calls += 1;
+    if (calls === 2) throw new Error("D1_ERROR: simulated mid-run fault");
+    return realBatch(stmts);
+  };
+  const fault = (await runRestore(envWith(faultDb, r2), { runId: SPLIT_RUN, confirm: true })) as RestoreResult;
+  const PARTIAL_REASON = "partial restore: the target D1 may be inconsistent; drop it and retry into a fresh database";
+  ok("a mid-run write fault is a failure with the partial-restore reason, never ok", fault.ok === false && fault.failures.length > 0 && fault.failures.some((f) => f.reason === PARTIAL_REASON && f.cls === "sink-write"));
+  ok("a mid-run write fault is not reported as a fresh-target refusal", !fault.failures.some((f) => /not empty/.test(f.reason)));
+  ok("the fault stopped the apply part way: the first batch ran, the second threw", calls >= 2);
+
+  // B-673: a recordName that names one part of a D1 database (header, a row page, the schema) is refused
+  // before any write, on the dry run and the apply. A row page would append into a target with no
+  // fresh-target check; the header alone would create tables with no rows.
+  const partNames = [header, recs.find((r) => r.name.startsWith(rowsPrefix))!.name, `${DB_NAME}/20-schema`];
+  for (const partName of partNames) {
+    const partDb = new MockD1();
+    const partApply = (await runRestore(envWith(partDb, r2), { runId: SPLIT_RUN, confirm: true, recordName: partName })) as RestoreResult;
+    ok(`a recordName of ${partName} is refused on apply and writes nothing`, partApply.ok === false && partApply.recordsRestored === 0 && partDb.tables.size === 0 && partDb.batches === 0 && /restored whole or not at all/.test(partApply.reason ?? "") && (partApply.reason ?? "").includes(DB_NAME));
+    const partDry = (await runRestore(envWith(new MockD1(), r2), { runId: SPLIT_RUN, recordName: partName })) as RestorePlan;
+    ok(`a recordName of ${partName} is refused on the dry run with the same reason and plans no write`, partDry.ok === false && partDry.plannedWrites === 0 && partDry.reason === partApply.reason);
+  }
+  const missingName = (await runRestore(envWith(new MockD1(), r2), { runId: SPLIT_RUN, recordName: `${DB_NAME}/10-rows/999999-nope/000000` })) as RestorePlan;
+  ok("a recordName that matches no record still reports the not-found reason", missingName.ok === false && /record not found in run/.test(missingName.reason ?? ""));
+}
+
+// MockKV is the KV namespace surface the restore sink writes through: put counts every write, and get reports
+// every key absent (the existence check of an onExisting "skip" request).
+class MockKV {
+  store = new Map<string, Uint8Array>();
+  putCount = 0;
+  async put(k: string, v: ArrayBuffer | Uint8Array): Promise<void> {
+    this.putCount++;
+    this.store.set(k, v instanceof Uint8Array ? v : new Uint8Array(v));
+  }
+  async get(_k: string, _opts?: unknown): Promise<null> { return null; }
+}
+
+// ---- PROOF 12d (B-643, oversize D1 refusal wording and routes) ----
+// A mixed-scope restore (KV keys plus a D1 database over the limit) is refused whole on the dry run and the
+// apply, writes nothing to either store, and names only routes that work: the include prefix that leaves the
+// database out restores the KV keys. A database that fits 200 records but not the 160 of a "skip" request is
+// told to send it in a request that does not keep live keys, and a request that cuts an oversize database is sent offline without an
+// include-prefix route. Every database over the limit is named, and a count is called a count in scope. ----
+async function proveOversizeD1Routes(ctx: Omit<D1RestoreCtx, "recs" | "r2">): Promise<void> {
+  const { signer, recipients, envWith } = ctx;
+  const NS = "sessions";
+  const U = 'CREATE TABLE "users" (id INTEGER PRIMARY KEY, name TEXT)';
+  const buildD1 = (rows: number): MockD1 => {
+    const db = new MockD1();
+    db.seedTable("users", U, ["id", "name"], Array.from({ length: rows }, (_, i) => [i + 1, `u${i}`]));
+    return db;
+  };
+  const crawl = async (rows: number): Promise<SourceRecord[]> => (await collectCrawl(new D1Source(buildD1(rows) as unknown as D1Database, DB_NAME, D1_PAGE_BYTE_LIMIT, 1).crawlFrom({ include: [], exclude: [] }, null))).records;
+  const sealMixed = async (d1Recs: SourceRecord[], runId: string, withKv: boolean): Promise<MockR2> => {
+    const kvRecs = withKv ? ["sess:1", "sess:2", "sess:3"].map((name) => ({ sourceType: "kv" as const, name, value: utf8(`v-${name}`), namespace: NS })) : [];
+    const archive = await buildArchive({
+      downpipeId: "dp_d1_mixed",
+      downpipeName: "d1mixed",
+      cadence: "3600s",
+      runId,
+      master: rand(32),
+      recipients,
+      signer,
+      records: [...kvRecs, ...d1Recs.map((r) => ({ sourceType: "d1" as const, name: r.name, value: r.value!, ...(r.descriptor ? { descriptor: r.descriptor } : {}) }))],
+      windowStart: "2026-06-07T00:00:00.000Z",
+      windowEnd: "2026-06-07T00:00:01.000Z",
+      createdAt: "2026-06-07T00:00:01.000Z",
+      runlogIndex: 1,
+      prevRunId: null,
+      randomNonce: () => rand(16),
+      randomSalt: () => rand(16),
+    });
+    const r2 = new MockR2();
+    for (const [k, b] of archive) r2.store.set(k, b);
+    return r2;
+  };
+  const envKv = (db: MockD1, r2: MockR2, kv: MockKV): Env => ({ ...envWith(db, r2), [`KV_${NS}`]: kv } as unknown as Env);
+  const header = `${DB_NAME}/00-header`;
+
+  // MIXED SCOPE: 3 KV keys + one D1 database of 207 records (205 row pages) = 210 records, over the limit of 200.
+  const MIX_RUN = "01ARZ3NDEKTSV4RRFFQ69G5MX1";
+  const bigRecs = await crawl(205);
+  ok("the mixed-scope fixture D1 holds 207 records (header + 205 row pages + schema)", bigRecs.length === 207);
+  const mixR2 = await sealMixed(bigRecs, MIX_RUN, true);
+  const total = bigRecs.length + 3;
+  const kvDry = new MockKV();
+  const dbDry = new MockD1();
+  const dry = (await runRestore(envKv(dbDry, mixR2, kvDry), { runId: MIX_RUN })) as RestorePlan;
+  const dryReason = dry.reason ?? "";
+  ok("a mixed KV + oversize D1 dry-run is refused as too large with the combined count", dry.ok === false && dry.plannedWrites === 0 && dryReason.includes(`covers ${total} records, more than the in-account limit of 200`));
+  ok("the mixed-scope refusal names the D1 database with its in-scope count and sends it offline", dryReason.includes(`the D1 database ${DB_NAME} has ${bigRecs.length} records in scope, more than the limit of 200 for one request`) && /so do not split it across include prefixes: recover the full run offline with the downpipe CLI/.test(dryReason));
+  ok("the mixed-scope refusal offers the include route only with the database left out", /include prefixes that leave that database out and each select at most 200 records/.test(dryReason) && !/split it with include prefixes into requests/.test(dryReason));
+  const kvApply = new MockKV();
+  const dbApply = new MockD1();
+  const applied = (await runRestore(envKv(dbApply, mixR2, kvApply), { runId: MIX_RUN, confirm: true })) as RestoreResult;
+  ok("the mixed-scope apply is refused with the same reason and writes nothing to the KV namespace or the D1 database", applied.ok === false && applied.recordsRestored === 0 && applied.reason === dryReason && kvApply.putCount === 0 && dbApply.tables.size === 0 && dbApply.batches === 0);
+
+  // The advised route works: an include prefix that leaves the database out restores the KV keys.
+  const kvOk = new MockKV();
+  const dbOk = new MockD1();
+  const planOk = (await runRestore(envKv(new MockD1(), mixR2, new MockKV()), { runId: MIX_RUN, include: ["sess:"] })) as RestorePlan;
+  ok("the include prefix that leaves the oversize database out plans the 3 KV keys", planOk.ok === true && planOk.plannedWrites === 3);
+  const appliedOk = (await runRestore(envKv(dbOk, mixR2, kvOk), { runId: MIX_RUN, confirm: true, include: ["sess:"] })) as RestoreResult;
+  ok("the include prefix that leaves the oversize database out restores the KV keys and leaves the D1 target untouched", appliedOk.ok === true && appliedOk.recordsRestored === 3 && kvOk.putCount === 3 && dbOk.tables.size === 0 && dbOk.batches === 0);
+
+  // The database alone, by its whole-database prefix, is over the limit and is refused as too large, not split.
+  const kvOnly = new MockKV();
+  const wholeDb = (await runRestore(envKv(new MockD1(), mixR2, kvOnly), { runId: MIX_RUN, confirm: true, include: [`${DB_NAME}/`] })) as RestoreResult;
+  ok("the oversize database by its own prefix is refused as too large and writes nothing", wholeDb.ok === false && wholeDb.recordsRestored === 0 && /more than the in-account limit of 200/.test(wholeDb.reason ?? "") && kvOnly.putCount === 0);
+
+  // A request that cuts the oversize database (KV plus its header only) is refused as a split, and the advice
+  // names only the offline route: a request with the whole-database include prefix would be refused as too large.
+  const cutKv = new MockKV();
+  const cutDb = new MockD1();
+  const cut = (await runRestore(envKv(cutDb, mixR2, cutKv), { runId: MIX_RUN, confirm: true, include: ["sess:", header] })) as RestoreResult;
+  const cutReason = cut.reason ?? "";
+  ok("a mixed request that cuts the oversize database is refused as a split and writes nothing", cut.ok === false && cut.recordsRestored === 0 && cutReason.includes("this restore takes only part of the D1 database") && cutKv.putCount === 0 && cutDb.tables.size === 0 && cutDb.batches === 0);
+  ok("the split refusal for an oversize database names only the offline route", /A database of more than 200 records cannot be restored whole in one request \(this one has 207 records\), so recover it offline with the downpipe CLI\./.test(cutReason) && !/include prefix/.test(cutReason));
+
+  // SKIP CEILING: a database of 170 records fits the 200 of a default request but not the 160 of a "skip" request.
+  const SKIP_RUN = "01ARZ3NDEKTSV4RRFFQ69G5SK1";
+  const midRecs = await crawl(168);
+  ok("the skip fixture D1 holds 170 records (over 160, under 200)", midRecs.length === 170);
+  const skipR2 = await sealMixed(midRecs, SKIP_RUN, false);
+  const skipDry = (await runRestore(envWith(new MockD1(), skipR2), { runId: SKIP_RUN, onExisting: "skip" })) as RestorePlan;
+  const skipReason = skipDry.reason ?? "";
+  ok("a skip request over 160 for a 170-record database is refused", skipDry.ok === false && skipDry.plannedWrites === 0 && skipReason.includes("more than the in-account limit of 160"));
+  ok("the skip refusal says the 160 limit comes from skipping existing keys and offers a request that does not keep live keys", skipReason.includes(`the D1 database ${DB_NAME} has 170 records in scope, more than the limit of 160 for one request, a limit that applies because this request skips existing keys`) && /send that database whole in a request that does not keep live keys \(the limit is 200 records there\), or recover the full run offline/.test(skipReason));
+  const noSkip = (await runRestore(envWith(new MockD1(), skipR2), { runId: SKIP_RUN })) as RestorePlan;
+  ok("the same 170-record database in a request that does not keep live keys is not refused", noSkip.ok === true && noSkip.plannedWrites === 170);
+  const skipApplyDb = new MockD1();
+  const skipApply = (await runRestore(envWith(skipApplyDb, skipR2), { runId: SKIP_RUN, confirm: true, onExisting: "skip" })) as RestoreResult;
+  ok("the skip apply is refused with the same reason and writes nothing", skipApply.ok === false && skipApply.reason === skipReason && skipApplyDb.tables.size === 0 && skipApplyDb.batches === 0);
+
+  // The split refusal tells the truth about routes for the same database. Under skip the whole-database prefix
+  // is offered only in a request that does not keep live keys; without skip it is offered plainly.
+  const splitSkip = (await runRestore(envWith(new MockD1(), skipR2), { runId: SKIP_RUN, onExisting: "skip", include: [header] })) as RestorePlan;
+  ok("a split of a 170-record database under skip offers the whole-database prefix only when live keys are not kept", /fits one request only when the request does not keep live keys \(the limit is 200 records without that and 160 with it\)\. Select the whole database in one request that does not keep live keys \(include prefix app_throwaway\/\)/.test(splitSkip.reason ?? ""));
+  const splitPlain = (await runRestore(envWith(new MockD1(), skipR2), { runId: SKIP_RUN, include: [header] })) as RestorePlan;
+  ok("a split of a 170-record database without skip offers the whole-database prefix plainly", /Select the whole database in one request \(include prefix app_throwaway\/\), or recover it offline with the downpipe CLI\./.test(splitPlain.reason ?? "") && !/keep live keys/.test(splitPlain.reason ?? ""));
+  const splitWhole = (await runRestore(envWith(new MockD1(), skipR2), { runId: SKIP_RUN, include: [`${DB_NAME}/`] })) as RestorePlan;
+  ok("the whole-database prefix the split advice names is accepted for that database", splitWhole.ok === true && splitWhole.plannedWrites === 170);
+
+  // EVERY DATABASE OVER THE LIMIT is named, with in-scope counts; a database under the limit is not.
+  const win = inAccountWindow(
+    [...Array.from({ length: 250 }, () => ({ g: "alpha" })), ...Array.from({ length: 300 }, () => ({ g: "beta" })), ...Array.from({ length: 40 }, () => ({ g: "gamma" }))],
+    [], [], undefined, (d: { g: string }) => d.g,
+  );
+  ok("the window lists every D1 database in scope with its count", win.d1Databases.length === 3 && win.d1Databases.some((d) => d.name === "gamma" && d.records === 40) && win.largestD1?.name === "beta");
+  const many = inAccountTooLargeReason(590, 200, { d1Tables: false, largestD1: win.largestD1, d1Databases: win.d1Databases });
+  ok("a refusal over several databases names each one over the limit with its in-scope count, largest first", many.includes("2 D1 databases each have more records in scope than the limit of 200 for one request: beta (300 records), alpha (250 records)") && !/gamma/.test(many) && /leave those databases out/.test(many));
+  const manySkip = inAccountTooLargeReason(590, 160, { d1Tables: false, largestD1: { name: "alpha", records: 190 }, d1Databases: [{ name: "alpha", records: 190 }, { name: "beta", records: 170 }] });
+  ok("two databases that each fit 200 but not 160 are both named and offered a request that does not keep live keys", manySkip.includes("alpha (190 records), beta (170 records)") && /send those databases whole in a request that does not keep live keys/.test(manySkip));
+  const mixedSkip = inAccountTooLargeReason(590, 160, { d1Tables: false, largestD1: { name: "alpha", records: 300 }, d1Databases: [{ name: "alpha", records: 300 }, { name: "beta", records: 170 }] });
+  ok("a database over 200 among the over-limit databases sends the refusal offline with no route that drops the skip", !/does not keep live keys/.test(mixedSkip) && /recover the full run offline/.test(mixedSkip));
 }
 
 // ---- PROOF 13 (D1 table-subset FK lint): a dry-run whose scope drops a SELECTED child's FK parent
@@ -653,11 +924,10 @@ async function proveDependencyLint(ctx: Omit<D1RestoreCtx, "recs" | "r2">): Prom
   ok("FK lint: the subset restore surfaces exactly one dependency warning (child -> missing parent)", w.length === 1 && w[0]!.database === DB_NAME && w[0]!.table === "orders" && w[0]!.missingParent === "users");
   ok("FK lint: the parent's row page was genuinely excluded from the plan (a real subset)", subsetPlan.skipped.some((s) => s.name.startsWith(`${DB_NAME}/10-rows/000000-`)));
 
-  // Header OUT of scope (excluded) but the child's rows in scope: the lint still finds the header in the
-  // run (run.records, any scope) and still warns -- it does not depend on the header being admitted.
+  // Header OUT of scope but the child's rows in scope: the rows would run with no fresh-target check, so the
+  // request is refused (B-643) and no dependency lint is needed for a plan that cannot run.
   const hdrOut = (await runRestore(envWith(new MockD1(), r2), { runId: FK_RUN, exclude: [`${DB_NAME}/00-header`, `${DB_NAME}/10-rows/000000-`] })) as RestorePlan;
-  const w2 = hdrOut.dependencyWarnings ?? [];
-  ok("FK lint: warns even when the header itself is out of scope (found via run.records)", w2.length === 1 && w2[0]!.table === "orders" && w2[0]!.missingParent === "users");
+  ok("FK lint: a request without the header is refused as a split database", hdrOut.ok === false && /restored whole or not at all/.test(hdrOut.reason ?? ""));
 
   // REGRESSION (empty-parent false positive): an EMPTY FK parent has NO row pages, so a whole-DB restore
   // drops nothing and must surface NO warning -- the short-circuit + parent-has-data filter catch this.
@@ -997,6 +1267,12 @@ async function main(): Promise<void> {
   // PROOF 12: a windowed in-account D1 is ALL-OR-NOTHING (never partially applied) and its
   // guidance steers an unrestored D1 offline rather than the impossible "re-run with a higher maxRecords".
   await proveWindowedD1AllOrNothing(ctxBase as Omit<D1RestoreCtx, "recs" | "r2">, ROWS_PER_PAGE);
+  // PROOF 12b: an oversize D1 database or d1Tables request is refused with the offline route, never a split.
+  await proveOversizeD1Refusal(ctxBase as Omit<D1RestoreCtx, "recs" | "r2">);
+  // PROOF 12c (B-643): include prefixes that cut a D1 database are refused, never applied in parts.
+  await proveSplitD1Refused(ctxBase as Omit<D1RestoreCtx, "recs" | "r2">);
+  // PROOF 12d (B-643): mixed-scope and skip-ceiling refusals name only routes that work.
+  await proveOversizeD1Routes(ctxBase as Omit<D1RestoreCtx, "recs" | "r2">);
   // PROOF 13 (D1 table-subset FK lint): a subset restore that drops a selected child's FK parent surfaces
   // a read-only dependency warning; a whole-DB restore surfaces none.
   await proveDependencyLint(ctxBase as Omit<D1RestoreCtx, "recs" | "r2">);

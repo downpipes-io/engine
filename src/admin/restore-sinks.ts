@@ -203,11 +203,53 @@ export const KEPT_EXISTING_REASON = "kept the live key or object: one of the sam
 // is planned; a larger one is real bytes by construction, so it is never decrypted just to check.
 export const MEDIA_MARKER_MAX = 4096;
 
+// TooLargeD1Scope tells inAccountTooLargeReason which D1 route is true for the refused request: d1Tables is
+// true for a D1 table selection, and largestD1 is the D1 database in scope with the most records (null when
+// the scope holds no D1 record; inAccountWindow returns it).
+export interface TooLargeD1Scope {
+  d1Tables: boolean;
+  largestD1: { name: string; records: number } | null;
+  // Every D1 database in scope with its in-scope record count (inAccountWindow returns it). When absent, the
+  // reason names only largestD1.
+  d1Databases?: ReadonlyArray<{ name: string; records: number }>;
+}
+
 // inAccountTooLargeReason is the single honest message both the dry-run and the apply return when the
 // in-scope window exceeds the in-account ceiling, so the two paths steer to the offline CLI with one voice.
 // ceiling is the limit that refused this request (inAccountCeiling), so a "skip" request names 160, not 200.
-export function inAccountTooLargeReason(n: number, ceiling: number = MAX_IN_ACCOUNT_RESTORE_RECORDS): string {
-  return `this restore covers ${n} records, more than the in-account limit of ${ceiling}; recover the full run offline with the downpipe CLI (it runs on your machine with no Worker limits), or run a bounded in-account restore with maxRecords <= ${ceiling}`;
+// An include-prefix split is offered only where it is true. A D1 table selection ignores include prefixes,
+// and the selection must arrive in one request into a fresh target, so it goes offline. A D1 database with more
+// records than the ceiling cannot fit one request, and a split would apply it in parts, so it goes offline
+// too; the other records can still be split, if each request leaves that database out.
+export function inAccountTooLargeReason(n: number, ceiling: number = MAX_IN_ACCOUNT_RESTORE_RECORDS, d1?: TooLargeD1Scope): string {
+  const head = `this restore covers ${n} records, more than the in-account limit of ${ceiling}`;
+  const offline = "recover the full run offline with the downpipe CLI (it runs on your machine with no Worker limits)";
+  if (d1?.d1Tables) {
+    return `${head}; a D1 table selection is applied in one request into a fresh target, and include prefixes do not apply to it, so it cannot be split across requests: ${offline}.`;
+  }
+  const dbs = d1?.d1Databases ?? (d1?.largestD1 ? [d1.largestD1] : []);
+  const over = dbs.filter((x) => x.records > ceiling).sort((a, b) => b.records - a.records);
+  if (over.length > 0) {
+    // The counts are the records of each database that this restore takes, which is the whole database unless
+    // the include or exclude prefixes leave some of its records out.
+    const named = over.map((x) => `${x.name} (${x.records} records)`).join(", ");
+    const one = over.length === 1;
+    const subject = one
+      ? `the D1 database ${over[0]!.name} has ${over[0]!.records} records in scope, more than the limit of ${ceiling} for one request`
+      : `${over.length} D1 databases each have more records in scope than the limit of ${ceiling} for one request: ${named}`;
+    const leaveOut = one ? "that database" : "those databases";
+    const keepRule = "A D1 database is restored whole or not at all in the account, so do not split it across include prefixes";
+    const rest = `Any KV, R2, cf-config or media records can be restored with include prefixes that leave ${leaveOut} out and each select at most ${ceiling} records.`;
+    // A request without "skip" takes up to MAX_IN_ACCOUNT_RESTORE_RECORDS, so a database over only the lower
+    // skip ceiling still fits one request when it is sent without Skip existing.
+    const fitsWithoutSkip = ceiling < MAX_IN_ACCOUNT_RESTORE_RECORDS && over.every((x) => x.records <= MAX_IN_ACCOUNT_RESTORE_RECORDS);
+    if (fitsWithoutSkip) {
+      return `${head}; ${subject}, a limit that applies because this request skips existing keys. ${keepRule}: send ${leaveOut} whole in a request that does not keep live keys (the limit is ${MAX_IN_ACCOUNT_RESTORE_RECORDS} records there), or ${offline}. ${rest}`;
+    }
+    return `${head}; ${subject}. ${keepRule}: ${offline}. ${rest}`;
+  }
+  const d1Whole = d1?.largestD1 ? " Keep each D1 database whole in one request." : "";
+  return `${head}; ${offline}, or split it with include prefixes into requests of at most ${ceiling} records each.${d1Whole} A request with Max records of ${ceiling} or fewer restores only its first records in scope.`;
 }
 
 // d1GroupOfDataRecord is the d1GroupOf extractor the data callers hand inAccountWindow: a D1 data record's
@@ -229,7 +271,8 @@ export function d1GroupOfDataRecord(d: { rec: ShardRecord }): string | null {
 //
 // maxRecords is therefore a budget over the COMBINED total, spent in apply order: data first, then
 // cf-config, then media. Each bucket gets the records the running budget can still afford, so a windowed
-// restore proceeds in BOUNDED, RESUMABLE batches (re-run with the next window to continue) rather than
+// restore proceeds in BOUNDED batches (a window always starts at the first record in scope; the rest are
+// reached by splitting the restore with include prefixes, not by re-running with a next window) rather than
 // half-completing. With no maxRecords the window is the whole set (the caller has already been refused if
 // total > inAccountCeiling). total is the combined in-scope count (the number the ceiling
 // check and the too-large reason use); outOfWindow is how many combined records the window left unrestored
@@ -255,7 +298,7 @@ export function inAccountWindow<D, C, M>(
   mediaPlan: M[],
   maxRecords: number | undefined,
   d1GroupOf?: (d: D) => string | null,
-): { dataWindow: D[]; configWindow: C[]; mediaWindow: M[]; total: number; outOfWindow: number; d1OutOfWindow: number } {
+): { dataWindow: D[]; configWindow: C[]; mediaWindow: M[]; total: number; outOfWindow: number; d1OutOfWindow: number; largestD1: { name: string; records: number } | null; d1Databases: Array<{ name: string; records: number }> } {
   const total = plan.length + configPlan.length + mediaPlan.length;
   const budget = maxRecords && maxRecords >= 1 ? maxRecords : total;
   // The flat data slice: KV/R2 windowing is exactly as before. cf-config / media spend the budget LEFT by
@@ -268,6 +311,12 @@ export function inAccountWindow<D, C, M>(
   const mediaWindow = mediaPlan.slice(0, afterConfig);
 
   let dataWindow = flatData;
+  // largestD1 is the D1 database in the plan with the most records, so a too-large refusal can tell a
+  // database that cannot fit one request from a scope that a split by include prefixes can serve.
+  let largestD1: { name: string; records: number } | null = null;
+  // d1Databases lists every D1 database in the plan with its in-scope record count, so a too-large refusal can
+  // name each database over the ceiling and not only the largest.
+  const d1Databases: Array<{ name: string; records: number }> = [];
   if (d1GroupOf) {
     // A D1 database's records are contiguous in the plan (archive order). Drop any D1 group that is only
     // partially inside the flat slice, by comparing its count in the whole plan to its count in the slice.
@@ -275,6 +324,10 @@ export function inAccountWindow<D, C, M>(
     for (const d of plan) {
       const g = d1GroupOf(d);
       if (g !== null) groupTotal.set(g, (groupTotal.get(g) ?? 0) + 1);
+    }
+    for (const [name, records] of groupTotal) {
+      d1Databases.push({ name, records });
+      if (largestD1 === null || records > largestD1.records) largestD1 = { name, records };
     }
     const groupInWindow = new Map<string, number>();
     for (const d of flatData) {
@@ -302,22 +355,31 @@ export function inAccountWindow<D, C, M>(
     const d1Applied = dataWindow.reduce((n, d) => n + (d1GroupOf(d) !== null ? 1 : 0), 0);
     d1OutOfWindow = d1InPlan - d1Applied;
   }
-  return { dataWindow, configWindow, mediaWindow, total, outOfWindow: total - windowed, d1OutOfWindow };
+  return { dataWindow, configWindow, mediaWindow, total, outOfWindow: total - windowed, d1OutOfWindow, largestD1, d1Databases };
 }
 
 // windowSkippedReason is the SINGLE honest message both the dry-run and the apply put in the "(window)"
-// skipped marker when maxRecords left records unrestored. The default (idempotent KV/R2/cf-config/media
-// remainder) can be continued by re-running with a higher maxRecords. But when a D1 database was left
-// unrestored (d1OutOfWindow > 0), re-running with a higher maxRecords is NOT a safe instruction for it: an
-// in-account D1 restore is NOT resumable (RestoreRequest has no cursor) and a large D1 may not even fit the
-// in-account ceiling, so such a D1 was deliberately NOT partially applied and must be recovered offline.
-// The message then names the offline path for the D1 and keeps the re-run option only for the idempotent
-// remainder, so it never gives the impossible "re-run to finish the D1" advice the old single message did.
-export function windowSkippedReason(outOfWindow: number, d1OutOfWindow: number): string {
-  if (d1OutOfWindow > 0) {
-    return `windowed restore: ${outOfWindow} record(s) beyond maxRecords were not restored. A D1 database that did not fully fit the window was NOT partially applied (an in-account D1 restore is not resumable); recover the full run offline with the downpipe CLI. Any remaining idempotent records (KV/R2/cf-config/media) can instead be continued by re-running with a higher maxRecords.`;
+// skipped marker when maxRecords left records unrestored. A window always starts at the first record in
+// scope (RestoreRequest has no offset or cursor), so a re-run with a larger maxRecords reaches more records
+// only up to the in-account ceiling, and never the records past it. When the whole scope fits the ceiling
+// (total <= ceiling), a re-run without maxRecords restores it all. When it does not, the records past the
+// ceiling are reached by splitting the restore with include prefixes that each select at most the ceiling.
+// When a D1 database was left unrestored (d1OutOfWindow > 0) the message names the offline path for it: an
+// in-account D1 restore is NOT resumable and was deliberately NOT partially applied. total and ceiling are
+// optional so a caller without them still gets the true, general wording.
+export function windowSkippedReason(outOfWindow: number, d1OutOfWindow: number, total?: number, ceiling: number = MAX_IN_ACCOUNT_RESTORE_RECORDS): string {
+  if (d1OutOfWindow > 0 && total !== undefined && total <= ceiling) {
+    // The whole scope fits one request, so the database was left out only by Max records: a re-run without it
+    // restores the database whole in the account, and the offline CLI is not needed.
+    return `windowed restore: ${outOfWindow} record(s) beyond Max records were not restored. A D1 database that did not fully fit the window was NOT partially applied (an in-account D1 restore is not resumable). The ${total} records in scope fit the in-account limit of ${ceiling}, so re-run without Max records to restore it whole, or recover the full run offline with the downpipe CLI.`;
   }
-  return `windowed restore: ${outOfWindow} record(s) beyond maxRecords were not restored; re-run with a higher maxRecords or recover the full run offline`;
+  if (d1OutOfWindow > 0) {
+    return `windowed restore: ${outOfWindow} record(s) beyond Max records were not restored. A D1 database that did not fully fit the window was NOT partially applied (an in-account D1 restore is not resumable); recover the full run offline with the downpipe CLI. Any remaining KV, R2, cf-config or media records can be restored with include prefixes that each select at most ${ceiling} records.`;
+  }
+  if (total !== undefined && total <= ceiling) {
+    return `windowed restore: ${outOfWindow} record(s) beyond Max records were not restored; the ${total} records in scope fit the in-account limit of ${ceiling}, so re-run without Max records, or recover the full run offline`;
+  }
+  return `windowed restore: ${outOfWindow} record(s) beyond Max records were not restored. A window always starts at the first record in scope, so a larger Max records reaches more records only up to the in-account limit of ${ceiling}, and never the records past it. Split the restore with include prefixes that each select at most ${ceiling} records, or recover the full run offline with the downpipe CLI.`;
 }
 
 // The verbatim break-glass message the drill returns, reused so the two recovery routes

@@ -513,6 +513,12 @@ export interface Env {
   // (value "true"; presence is the signal). While it is bound the engine seals to break-glass alone and opens
   // no run with OPERATIONAL_PRIVATE (keys-env.ts operationalRetired).
   OPERATIONAL_RETIRED?: string;
+  // ALERT_FALLBACK_EMAIL_TO is the opt-in, comma-separated list of custom-domain addresses a SECURITY alert is
+  // emailed to straight from the Worker when the alert cannot read its notification channels from the scheduler
+  // (the scheduler Durable Object is unreachable or answers unusably). Off when unset: there is no fallback to
+  // BOOTSTRAP_OWNER_EMAIL. Sending needs the EMAIL binding plus EMAIL_FROM. At most 6 emails per 10 minutes per
+  // isolate. A public address list, not a secret.
+  ALERT_FALLBACK_EMAIL_TO?: string;
 
   // Source bindings are added per downpipe, for example:
   // KV_<id>: KVNamespace; R2_<id>: R2Bucket; D1_<id>: D1Database; SECRET_<name>: ...

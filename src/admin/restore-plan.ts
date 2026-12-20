@@ -3,6 +3,7 @@ import type { Env } from "../env.d.ts";
 import type { ShardRecord } from "../format/manifest.ts";
 import type { Run } from "../format/reader.ts";
 import { log } from "../log.ts";
+import { RecordFailureTally } from "../restore-reasons.ts";
 import { cfWriteIds } from "../sources/cf-config-core.ts";
 import { CF_CONFIG_COVERAGE_ID, CF_CONFIG_IDENTITY_ID, type CfApi, type CfConfigSurface, surfaceById } from "../sources/cf-config-surfaces.ts";
 import { d1DatabaseNameFromRecordName, d1TableIndexFromRowRecordName } from "../sources/d1.ts";
@@ -41,11 +42,10 @@ import { withRecordIdentity } from "./restore-fault-identity.ts";
 export const CF_CONFIG_COVERAGE_REASON =
   "Cloudflare config coverage (names each surface this backup has no record for, and why: not used, not on the plan, no zone selected, or not selected); informational, not a restorable surface";
 
-// buildRestorePlan classifies every in-scope record up front into the four plan buckets (data writes,
-// cf-config re-applies, media re-uploads, out-of-band) or skips it, EXACTLY as the inline loop did. It
-// returns a ReservedRefusal the moment a reserved target binding is detected (in any record's resolved
-// binding or a secrets target override) so a confirm run never writes a single byte when a reserved
-// binding is in play. Otherwise it returns the populated plan state. No write happens here.
+// buildRestorePlan classifies every in-scope record up front into the four plan buckets (data writes, cf-config re-applies,
+// media re-uploads, out-of-band) or skips it, EXACTLY as the inline loop did. It returns a ReservedRefusal the moment a reserved
+// target binding is detected (in any record's resolved binding or a secrets target override) so a confirm run never writes a
+// single byte when a reserved binding is in play. Otherwise it returns the populated plan state. No write happens here.
 export function buildRestorePlan(env: Env, body: RestoreRequest, run: Run, inRecordScope: (name: string) => boolean, confirm: boolean, sourceBindings?: ReadonlyMap<string, string>, d1Restrict?: { database: string; tables: ReadonlySet<string> }): RestorePlanState | ReservedRefusal {
   const skipped: RestoreSkipped[] = [];
   // sinkUnresolved counts ONLY the records resolveSink REFUSED (a missing/misnamed target binding, or a
@@ -354,22 +354,33 @@ export async function runDryRun(body: RestoreRequest, run: Run, state: RestorePl
   // Window the COMBINED in-account work (data + cf-config + media) so the dry-run reports the same ceiling
   // and the same windowed/outOfWindow honesty the apply enforces: a media/cf-config-heavy run is
   // counted, refused-when-oversized and sliced identically on both paths.
-  const { dataWindow: window, configWindow, mediaWindow, total: inAccountTotal, outOfWindow, d1OutOfWindow } = inAccountWindow(plan, configPlan, mediaPlan, body.maxRecords, d1GroupOfDataRecord);
+  const { dataWindow: window, configWindow, mediaWindow, total: inAccountTotal, outOfWindow, d1OutOfWindow, largestD1, d1Databases } = inAccountWindow(plan, configPlan, mediaPlan, body.maxRecords, d1GroupOfDataRecord);
   // An oversized in-account restore cannot complete in one Worker invocation; report it honestly
   // (steer to the offline CLI) rather than dying at the subrequest cap mid-verify. The ceiling bounds the
   // COMBINED window (data + cf-config + media), so an unbounded oversized run is refused AND a windowed
   // restore whose combined window still exceeds the ceiling is refused too.
   const ceiling = inAccountCeiling(body);
   if (window.length + configWindow.length + mediaWindow.length > ceiling) {
-    return { ok: false, runId, mode: "dry-run", recordsVerified: 0, isLatest, plannedWrites: 0, bytes: 0, sample: [], skipped: [...skipped, ...outOfBand], reason: inAccountTooLargeReason(inAccountTotal, ceiling) };
+    return { ok: false, runId, mode: "dry-run", recordsVerified: 0, isLatest, plannedWrites: 0, bytes: 0, sample: [], skipped: [...skipped, ...outOfBand], reason: inAccountTooLargeReason(inAccountTotal, ceiling, { d1Tables: body.d1Tables !== undefined, largestD1, d1Databases }) };
   }
+  // A record that fails to verify used to end the pass at once, so the one catch in restore.ts saw exactly
+  // one error and could never tell an absent segment from an altered record that came later. The tally reads
+  // on past an ABSENT segment (nothing is written in a dry run) and stops at the first failure of any other
+  // kind; after the window it raises the first such failure, or DanglingOnlyRestoreError when every failure
+  // was an absent segment. restore.ts's catch classifies either one (restore-reasons.ts).
+  const tally = new RecordFailureTally();
   for (const { rec, resolved } of window) {
     // Verifying proves recoverability without writing. A large R2 record is verified through the
     // constant-memory STREAMING path (the same path apply will use), so a multi-GB value's dry-run
     // verify never materialises it whole. A D1 record cannot stream (it is verified whole and then
     // shape-checked); everything else takes the buffered restoreRecord.
     if (shouldStream(rec, bufferedMaxBytes)) {
-      await verifyRecordStreamingDiscard(run, rec); // streams, authenticates, checks final SHA-384
+      try {
+        await verifyRecordStreamingDiscard(run, rec); // streams, authenticates, checks final SHA-384
+      } catch (e) {
+        if (tally.noteFailure(e)) throw e;
+        continue;
+      }
     } else {
       // restoreRecord proves the archive plaintext SHA-384, but for a D1 record that only
       // proves the BYTES are intact, not that they decode into a replayable schema-plus-rows
@@ -379,7 +390,13 @@ export async function runDryRun(body: RestoreRequest, run: Run, state: RestorePl
       // dry-run with zero writes instead of passing "dry-run clean" and failing on apply. A
       // decode failure is a per-record skip (it would not replay), not a whole-run abort, and
       // it is excluded from plannedWrites so the plan never promises a write that cannot land.
-      const value = await run.restoreRecord(rec); // verifies the plaintext SHA-384
+      let value: Uint8Array;
+      try {
+        value = await run.restoreRecord(rec); // verifies the plaintext SHA-384
+      } catch (e) {
+        if (tally.noteFailure(e)) throw e;
+        continue;
+      }
       // RESTORE-SKIP: a data record whose value is an incompleteness MARKER
       // (_vanished / _skipped, not real bytes) is NOT a planned write -- writing it back would re-create a
       // deleted/uncaptured key with sentinel JSON. Surface it out of band (mirrors the media marker preview
@@ -421,6 +438,9 @@ export async function runDryRun(body: RestoreRequest, run: Run, state: RestorePl
     bytes += rec.plaintextSize;
     if (sample.length < sampleCap) sample.push(exists === null ? resolved.sample : { ...resolved.sample, targetExists: exists });
   }
+  // Every record in the window has been read. Only absent segments failed, if any failed at all.
+  const verdict = tally.verdict();
+  if (verdict !== undefined) throw verdict;
   // cf-config DRY-RUN: compute the per-surface diff READ-ONLY (write(dryRun:true) reads live config and
   // diffs the verified snapshot; it writes nothing). A surface whose read or diff throws (a token-scope
   // error, an incomplete snapshot) is surfaced out of band with a coarse reason, never failing the plan.
@@ -464,7 +484,7 @@ export async function runDryRun(body: RestoreRequest, run: Run, state: RestorePl
   // The reason steers an unrestored (non-resumable) D1 OFFLINE rather than telling the operator to re-run
   // with a higher maxRecords to finish it (windowSkippedReason branches on d1OutOfWindow), matching the apply.
   const windowSkipped: RestoreSkipped[] = outOfWindow > 0
-    ? [{ name: "(window)", reason: windowSkippedReason(outOfWindow, d1OutOfWindow) }]
+    ? [{ name: "(window)", reason: windowSkippedReason(outOfWindow, d1OutOfWindow, inAccountTotal, ceiling) }]
     : [];
   // D1 DEPENDENCY LINT: advise if a chosen table subset omits a selected child's FK parent (read-only,
   // over the full in-scope plan, independent of the maxRecords window).

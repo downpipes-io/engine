@@ -14,7 +14,7 @@ import type { AdminRouteStage } from "./diag-records.ts";
 import { gate, jsonError, jsonResponse, ownerActionGate, ownerActionQueuedResponse, rateLimited, recordAudit, recordAuditAfterSelfDeploy, recordBookkeepingAfterSelfDeploy, requireAllUpdateApproval, updateNeedsDualControl, validateDeployToken } from "./router-core.ts";
 import { doURL } from "../do-url.ts";
 import { fetchArtefactBytes, resolveEngineAccount } from "./router-sources.ts";
-import { freshnessRefusal, noteUpdateAttempt, noteUpdateDegradations, noteUpdateGuardRefusal, pendingUpdateRefusal, readUpdateFloor } from "./router-updates-shared.ts";
+import { ACCOUNT_UNMARKED_DEPLOY_COPY, freshnessRefusal, noteUpdateAttempt, noteUpdateDegradations, noteUpdateGuardRefusal, pendingUpdateRefusal, readUpdateFloor } from "./router-updates-shared.ts";
 import { liveSingleVersion, type RampInput, rampPercentageValid, settleAfterRamp, startGradualRamp } from "./update-apply.ts";
 import { makeHealthGate } from "./update-gate.ts";
 import { parseComponentsRequest } from "./update-orchestrate.ts";
@@ -208,7 +208,7 @@ export async function handleRampSettle(a: RampRouteArgs): Promise<Response> {
     if (accountId === null) {
       await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "account-unmarked");
       await noteUpdateAttempt(scheduler, "settle-refused");
-      return jsonError("the engine's own Cloudflare account is not marked", 400);
+      return jsonError(ACCOUNT_UNMARKED_DEPLOY_COPY, 400);
     }
     const scriptName = typeof env.WORKER_NAME === "string" && env.WORKER_NAME.trim() !== "" ? env.WORKER_NAME.trim() : "downpipe-engine";
     const driver = makeCfDeployDriver({ token, accountId, scriptName });

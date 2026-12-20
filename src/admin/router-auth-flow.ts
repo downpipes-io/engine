@@ -16,7 +16,7 @@ import { bodyTooLargeResponse, PRE_AUTH_MAX_BODY_BYTES, readBoundedRequestText }
 import { type PasskeyCeremony, passkeySignalName } from "./passkey-types.ts";
 import { attemptedMethod, authRateLimited, logAuthFailure, requireStepUp, logAuthCeremonySuccess } from "./router-core.ts";
 import { type AdminRuntime, doURL, recordAuthSignalEdge, schedulerStub } from "./router-helpers.ts";
-import { routeAuthChangeAlert, routeCredentialEnrolAlert, routeRecoveryAlert, routeSignInContextAlert } from "./router-notify.ts";
+import { routeAuthChangeAlert, routeCredentialEnrolAlert, routeRecoveryAlert, routeRecoveryOuterLimitAlert, routeSignInContextAlert } from "./router-notify.ts";
 import { breakGlassRetiredViaDO, passkeyOriginAndRpId, verifyPasskeySessionViaDO } from "./router-session.ts";
 import { originFailClass, readSessionCookie, sessionClearCookie, sessionSetCookie } from "./session.ts";
 import { consumePasskeySessionMintFault } from "./test-faults.ts";
@@ -48,7 +48,13 @@ export async function handleRecovery(req: Request, env: Env, runtime?: AdminRunt
   // read, so a flood is shed early. The DO then applies the HARD per-email-and-source + per-IP recovery limit (fail
   // closed) on top; this outer one is the cheap first line, the DO's is the authoritative one.
   const authLimited = await authRateLimited(scheduler, req, runtime);
-  if (authLimited) return authLimited;
+  if (authLimited) {
+    // A recovery-code attempt the outer limiter refused (over the per-IP cap, or the limiter failing closed)
+    // never reaches the DO, so the DO's own abuse signal cannot fire for it. Raise the abuse alert here,
+    // bounded to one per rate-check window so a flood cannot become an alert flood.
+    fireInBackground(routeRecoveryOuterLimitAlert(env, scheduler));
+    return authLimited;
+  }
   // CSRF is not applicable here: recovery is an UNAUTHENTICATED sign-in that carries no ambient credential a
   // foreign page could ride (there is no session cookie yet); like login/finish it is not Origin-gated.
   // The body is read under PRE_AUTH_MAX_BODY_BYTES: an unauthenticated caller cannot push a large body into the DO.

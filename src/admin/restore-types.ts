@@ -228,8 +228,8 @@ export interface CrossAccountWarning {
 
 // CrossZoneWarning is the ZONE twin of CrossAccountWarning, and it exists because the account guard does
 // not cover the case that is far easier to hit. A customer with several zones in one account picks the
-// wrong one in the console: the account matches, so nothing gates, and 118 zone-scoped surfaces (DNS,
-// rulesets, page rules, zone settings) are written into the wrong zone. The restore is additive, so it
+// wrong one in the console: the account matches, so nothing gates, and the zone-scoped surfaces with a writer (DNS,
+// page rules, firewall access rules, email routing) are written into the wrong zone. The restore is additive, so it
 // does not delete the target zone's records; it pollutes the zone with another zone's configuration,
 // which is its own kind of outage and a tedious one to unpick.
 //

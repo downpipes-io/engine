@@ -218,7 +218,7 @@ export function StepUpMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       // nothing to assert with yet), and ending the member's OWN sessions (V7.5.2 asks for "at least one
       // factor" again, and a sign-in at the identity provider within STEPUP_FRESH_MS is that factor; the
       // action reaches no session but the caller's own).
-      if (now - res.iat < STEPUP_FRESH_MS && ((res.method === "passkey" && !res.recovered) || body.purpose === "enrol-passkey" || body.purpose === "end-own-session")) return { satisfied: true };
+      if (now - res.iat < STEPUP_FRESH_MS && ((res.method === "passkey" && !res.recovered) || res.method === "token" || body.purpose === "enrol-passkey" || body.purpose === "end-own-session")) return { satisfied: true };
       if (typeof body.stepUpToken === "string" && body.stepUpToken.length > 0 && body.stepUpToken.length <= 64) {
         const tkKey = `${STEPUP_TOKEN_PREFIX}${res.subject}:${body.stepUpToken}`;
         const rec = await this.state.storage.get<{ expiresAt: number }>(tkKey);

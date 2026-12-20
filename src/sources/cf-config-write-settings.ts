@@ -3,8 +3,8 @@
 //
 // WHY THIS IS A SEPARATE SHAPE FROM zone-settings
 // -----------------------------------------------
-// The shipped `zone-settings` writer reads an ARRAY of {id, value, editable} and PATCHes each changed
-// member at /settings/{id}. These surfaces are the same product concept at a different granularity: one
+// The `zone-settings` surface is an ARRAY of {id, value, editable} whose members are each PATCHed
+// at /settings/{id}. These surfaces are the same product concept at a different granularity: one
 // endpoint returns ONE setting object, so there is no array to walk and no member id to append. The
 // zone-settings pattern does not generalise by copying, because its per-key isolation exists precisely
 // because that endpoint returns an array. This module keeps the parts that carry over and drops the part

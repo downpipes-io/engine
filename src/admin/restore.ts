@@ -14,7 +14,7 @@ import { runApply } from "./restore-apply.ts";
 import { openRunFromMaster, openVerifiedRun } from "./restore-open.ts";
 import { buildRestorePlan, runDryRun } from "./restore-plan.ts";
 import { makeReservedRefusalResult } from "./restore-plan-types.ts";
-import { BREAK_GLASS_REASON, bufferedRestoreMaxBytes, errId, SAMPLE_CAP } from "./restore-sinks.ts";
+import { BREAK_GLASS_REASON, bufferedRestoreMaxBytes, errId, inAccountCeiling, MAX_IN_ACCOUNT_RESTORE_RECORDS, SAMPLE_CAP } from "./restore-sinks.ts";
 import { RESTORE_ON_EXISTING, type RestoreDestFallback, type RestorePlan, type RestoreRequest, type RestoreResult } from "./restore-types.ts";
 
 export { restoreReceiptDigestHex, verifyRestoreReceiptSignature } from "./restore-receipt.ts";
@@ -133,6 +133,57 @@ async function resolveD1TableScope(run: Run, sel: { database: string; tables: st
   return { allow, selectedTablesLc };
 }
 
+// d1DatabaseCutByScope reports the first D1 database (in archive order) that the scope cuts, and how many
+// such databases there are, or null when none is cut. A database is cut when the scope takes some of its
+// records but not its header (the only record that runs the fresh-target check and creates the tables) or not
+// its schema record (the last record). Dropping row pages with the header and schema both in scope is a
+// deliberate row subset inside one request, shown in the plan, and is not a cut. It reads record names only.
+function d1DatabaseCutByScope(run: Run, inRecordScope: (name: string) => boolean): { database: string; count: number; largestRecords: number; firstRecords: number } | null {
+  const totals = new Map<string, { all: number; inScope: number; headerOut: boolean; schemaOut: boolean }>();
+  for (const rec of run.records) {
+    if (rec.sourceType !== "d1") continue;
+    const db = d1DatabaseNameFromRecordName(rec.name);
+    let g = totals.get(db);
+    if (g === undefined) { g = { all: 0, inScope: 0, headerOut: false, schemaOut: false }; totals.set(db, g); }
+    g.all++;
+    const inside = inRecordScope(rec.name);
+    if (inside) g.inScope++;
+    if (!inside && rec.name === `${db}/00-header`) g.headerOut = true;
+    if (!inside && rec.name === `${db}/20-schema`) g.schemaOut = true;
+  }
+  let first: string | null = null;
+  let firstRecords = 0;
+  let largestRecords = 0;
+  let count = 0;
+  for (const [db, g] of totals) {
+    if (g.inScope > 0 && (g.headerOut || g.schemaOut)) {
+      count++;
+      if (first === null) { first = db; firstRecords = g.all; }
+      if (g.all > largestRecords) largestRecords = g.all;
+    }
+  }
+  return first === null ? null : { database: first, count, largestRecords, firstRecords };
+}
+
+// d1SplitRefusalReason is the one sentence the dry run and the apply both return for a split D1 database.
+// ceiling is the in-account record limit of this request (160 under onExisting "skip", else 200). A route is
+// named only where it works: the include prefix that selects a whole database serves a database of at most
+// the ceiling records; a database of more records than that cannot be restored whole in one request, so a
+// request that names it with an include prefix would be refused as too large, and only the offline CLI is named.
+function d1SplitRefusalReason(cut: { database: string; count: number; largestRecords: number; firstRecords: number }, ceiling: number): string {
+  const others = cut.count > 1 ? ` (and ${cut.count - 1} more D1 database${cut.count > 2 ? "s" : ""})` : "";
+  const head = `this restore takes only part of the D1 database ${cut.database}${others}. A D1 database is restored whole or not at all in the account: its row pages run no fresh-target check, so applying it in parts can leave it half-restored.`;
+  const offline = "recover it offline with the downpipe CLI";
+  if (cut.largestRecords > MAX_IN_ACCOUNT_RESTORE_RECORDS) {
+    const which = cut.count > 1 ? `the largest has ${cut.largestRecords} records` : `this one has ${cut.firstRecords} records`;
+    return `${head} A database of more than ${MAX_IN_ACCOUNT_RESTORE_RECORDS} records cannot be restored whole in one request (${which}), so ${offline}.`;
+  }
+  if (cut.largestRecords > ceiling) {
+    return `${head} A database of ${cut.largestRecords} records fits one request only when the request does not keep live keys (the limit is ${MAX_IN_ACCOUNT_RESTORE_RECORDS} records without that and ${ceiling} with it). Select the whole database in one request that does not keep live keys (include prefix ${cut.database}/), or ${offline}.`;
+  }
+  return `${head} Select the whole database in one request (include prefix ${cut.database}/), or ${offline}.`;
+}
+
 export async function runRestore(env: Env, body: RestoreRequest, destOverride?: RuntimeDestConfig | null, options: RestoreOptions = {}): Promise<RestorePlan | RestoreResult> {
   // B4: PACE the restore's Cloudflare calls, exactly as the backup paces its crawl. Both legs were built
   // without a pacer while the seal path has had accountPacer(env) throughout, so a restore was the one
@@ -223,6 +274,16 @@ export async function runRestore(env: Env, body: RestoreRequest, destOverride?: 
     if (body.onExisting !== undefined && !(RESTORE_ON_EXISTING as readonly unknown[]).includes(body.onExisting)) {
       return restoreScopeError(confirm, runId, isLatest, 'onExisting must be "overwrite" or "skip"');
     }
+    // A D1 database restores as a sequence (header with the fresh-target check and CREATE, row pages, schema).
+    // An include or exclude that takes only part of that sequence would apply the database in parts: a later
+    // request's row pages run no fresh-target check and append into whatever the target holds. Refuse it
+    // before any write. A recordName is one exact record, so one that names a part of a D1 database (its
+    // header, a row page or its schema) is such a cut and is refused the same way. A d1Tables selection is an
+    // explicit scope that takes the header and the schema with its row pages.
+    if (d1Allow === null) {
+      const cut = d1DatabaseCutByScope(run, inRecordScope);
+      if (cut !== null) return restoreScopeError(confirm, runId, isLatest, d1SplitRefusalReason(cut, inAccountCeiling(body)));
+    }
     const sampleCap = body.maxRecords && body.maxRecords >= 1 ? body.maxRecords : SAMPLE_CAP;
 
     // Resolve every in-scope record up front. A reserved target binding (in the override or in any
@@ -247,9 +308,9 @@ export async function runRestore(env: Env, body: RestoreRequest, destOverride?: 
   } catch (e) {
     // Map the failure to a coarse, enumerated reason rather than leaking the raw exception; the detail goes
     // to the engine logs, exactly as the drill does. classifyRestoreFailure classifies by the reader's
-    // STRUCTURED failure category (RunIntegrityError), so a completeness/structural/integrity failure is
-    // ALWAYS the non-fallback "integrity check failed" and can never be mis-routed to a fallback-eligible
-    // reason by a message the old regex did not match.
+    // STRUCTURED failure category (RunIntegrityError): completeness, structural and integrity failures are
+    // the non-fallback "integrity check failed"; only the aggregate a full pass raises when every failure
+    // was an absent segment (DanglingOnlyRestoreError) is fallback-eligible.
     const reason = classifyRestoreFailure(e);
     log("error", `restore ${runId} [err:${errId(e)} ${reason.replace(/ /g, "-")}]`);
     return confirm

@@ -191,6 +191,35 @@ async function syslogSendTime(): Promise<void> {
       const r = await deliverSiemSyslog(PUBLIC_HOST, 6514, "cef", [fakeEvent(2)], META, { fetchImpl: dohStub({ a: ["203.0.113.5"] }, []) });
       ok("CONTROL: a public syslog host still delivers over one socket", r.ok === true && c.opens === 1);
     }
+    // THE HOST THE SOCKET DIALS IS THE HOST THAT WAS SCREENED. A host that is not a plain hostname or IP
+    // literal (a '#', ':', '/', '?', '@' or a space carries more than a host) is refused before any screen, any
+    // resolve and any socket; a plain host is dialled as its parsed (lower-case) form, which is also the form
+    // the allowlist, the internal screen and the resolve screen judged.
+    for (const host of ["evil.com#.corp.example.com", "evil.com:1.corp.example.com", "evil.com/x", "evil.com?x", "u@evil.com", "evil.com x", "::1"]) {
+      const c: ConnectCount = { opens: 0 };
+      const calls: string[] = [];
+      __setSyslogConnectForTest(countingConnect(c));
+      const r = await deliverSiemSyslog(host, 6514, "cef", [fakeEvent(5)], META, { fetchImpl: dohStub({ a: ["203.0.113.5"] }, calls) });
+      ok(`${JSON.stringify(host)} is refused with syslog-host-invalid and opens NO socket (got ${r.code ?? "ok"}, opens=${c.opens})`, r.ok === false && r.code === "syslog-host-invalid" && c.opens === 0);
+      ok(`${JSON.stringify(host)} asks the resolver nothing (${calls.length})`, calls.length === 0);
+    }
+    ok("syslog-host-invalid is a member of the CLOSED SYSLOG_FAIL_CODES allow-list", SYSLOG_FAIL_CODES.has("syslog-host-invalid"));
+    {
+      const dialled: string[] = [];
+      __setSyslogConnectForTest(((address: { hostname: string; port: number }) => {
+        dialled.push(address.hostname);
+        return {
+          opened: Promise.resolve(),
+          writable: { getWriter: () => ({ write: async () => {}, close: async () => {} }) },
+          close: async () => {},
+        };
+      }) as unknown as Parameters<typeof __setSyslogConnectForTest>[0]);
+      const calls: string[] = [];
+      const r = await deliverSiemSyslog("SIEM.Example.COM", 6514, "cef", [fakeEvent(6)], META, { fetchImpl: dohStub({ a: ["203.0.113.5"] }, calls) });
+      ok("CONTROL: an upper-case plain host delivers", r.ok === true);
+      ok(`the socket dials the parsed host that the screens judged (dialled ${dialled.join(",")})`, dialled.length === 1 && dialled[0] === "siem.example.com");
+      ok("the resolve screen asked about the dialled name", calls.length > 0 && calls.every((u) => u.includes("name=siem.example.com")));
+    }
     // THE SEAM: the emulator-driven validators pass allowInternalSink, and only they do. Without this the
     // destination-format census could not drive a real node:tls receiver on 127.0.0.1.
     {
@@ -325,6 +354,12 @@ async function syslogStoreTime(): Promise<void> {
     // The refusal must file under an HONEST audit class. Worded without the word "endpoint" it classified as
     // missing-fields, which says a complete submission was incomplete.
     ok(`the ${host} refusal files as endpoint-invalid, not missing-fields`, classifyPushRejectReason(new Error(msg ?? "")) === "endpoint-invalid");
+  }
+  for (const host of ["evil.com#.corp.example.com", "evil.com:1.corp.example.com", "siem.example.com:6514", "evil.com/x"]) {
+    const dobj = makeDO();
+    const msg = await rejects(() => dobj.setSiemPushDestination({ format: "cef", sink: "syslog-tls", enabled: true, syslog: { host, port: 6514 } }, OWNER));
+    ok(`the DO refuses to store a syslog host of ${JSON.stringify(host)} (a host that is not a plain host name or IP literal)`, msg !== null && /plain host name/.test(msg));
+    ok(`the ${JSON.stringify(host)} refusal files as endpoint-invalid`, classifyPushRejectReason(new Error(msg ?? "")) === "endpoint-invalid");
   }
   {
     const dobj = makeDO();

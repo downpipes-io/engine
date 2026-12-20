@@ -174,15 +174,35 @@ ordering in `ROLE_RANK` at `:65-72`; per-route authority is decided by the `ROLE
 capability map (`engine/src/admin/identity-rbac.ts:47-95`), not by rank. The last-Owner guard
 prevents the only effective Owner from being demoted or removed, enforced inside a single
 storage read-modify-write in the DO so there is no race (`setRole` at
-`engine/src/sched/scheduler-do-rbac-mutations.ts:42`, `deleteRole` at `:229`, each calling
-`checkOwnerRemoval` at `:89` and `:294`). While Require Approver is on, the floor is two Owners.
+`engine/src/sched/scheduler-do-rbac-mutations.ts:42`, `deleteRole` at `:230`, each calling
+`checkOwnerRemoval` at `:90` and `:304`). While Require Approver is on, the floor is two Owners.
 While two or more Owners exist, a change that takes the owner role away from a current Owner (a
 demotion to any other role, a custom-role assignment or a delete) is queued for a second Owner's
 approval, whatever the Require Approver setting (`autoGateOwnerRemoval`,
-`engine/src/sched/scheduler-do-change-control.ts:298`, applied at `:439`). Only an Owner may approve
-it (`:570`). A revoke of every sign-in factor of an Owner is refused while two or more Owners exist
-(`engine/src/sched/scheduler-do-signin-factors.ts:404`). So one Owner cannot bring the Owner count
+`engine/src/sched/scheduler-do-change-control.ts:306`, applied at `:502`). Only an Owner may approve
+it (`:645`). A revoke of every sign-in factor of an Owner is refused while two or more Owners exist
+(`engine/src/sched/scheduler-do-signin-factors.ts:457`). So one Owner cannot bring the Owner count
 down to one and then act alone. The bare-token break-glass is exempt from both rules.
+While Require Approver is on, a revoke of every sign-in factor of any other member
+(`POST /signin-factors/revoke`) is queued for a second holder of `roles.write` and answers 202. It
+removes no passkey, recovery code or invite, and ends no session, until that approver approves it
+(`gatedConfigMutation("signin-factors-revoke", ...)`,
+`engine/src/sched/scheduler-do-routing-identity.ts:118`). The Owner floor, the two-Owner rule and the
+refusal of a revoke of your own factors run when the request is made and again when it is approved. The
+SCIM facade's own caller revokes at once, as it deletes a role at once. The pending revoke is bound to
+the factors the member held when it was requested (`signInFactorFingerprint`); if they change before
+approval the request is superseded, and the pending change says so.
+The same rule applies to the delete of another member's passkey (`POST /passkey/credentials/delete`,
+`gatedConfigMutation("passkey-credential-delete", ...)`,
+`engine/src/sched/scheduler-do-routing-identity.ts:139`). A credential is the caller's own when its
+stored address equals the caller's normalised address; a caller with no address (the bare token) never
+owns one. A member's delete of their own passkey, a delete of a credential that does not exist, and any
+delete while Require Approver is off are applied directly. `POST /sessions/terminate-user` is not queued:
+it ends sessions at once and can be undone by signing in again. `POST /sessions/terminate-all` (Owner
+only) is not queued either. Both are the emergency path: while Require Approver is on every call writes an
+audit row and raises the credential-change alert. The delete of an Owner's passkey needs an Owner approver
+(`passkeyTargetOwner`), and with one Owner the request is refused with the break-glass route named. With the gate on the bare
+token can neither propose nor approve a change, and it can switch Require Approver off.
 A separate guard, `requireNotOwnerEscalation`
 (`engine/src/sched/scheduler-do-rbac-authority.ts:496`), lets only an Owner grant or remove the
 owner role. The Owner count operates over both bound and pending
@@ -205,7 +225,8 @@ server-side in the DO inside one read-modify-write (`approveRestore`,
 subject and so can be neither a distinct maker nor checker; a request or approval from it is
 refused (`engine/src/sched/scheduler-do-restore-approval.ts:304`, `:340`). The display emails
 (`requestedBy`/`approvedBy`) are recorded alongside for the trail, and `canApprove` also refuses
-an approval whose email equals the requester's (`engine/src/admin/approvals.ts:596`). One person
+an approval whose email equals the requester's once both are trimmed, lowercased and put in Unicode
+NFC (`engine/src/admin/approvals.ts:596`). One person
 can hold two subjects that share one verified email, so the email check is a second floor.
 
 ### 1.5 Operator recommendation
@@ -270,7 +291,7 @@ key-as-argument core the DO drives: `signSession`, `engine/src/admin/session.ts:
   tampered or forged body can never set the email or extend the expiry
   (`engine/src/admin/session.ts:319-387`, the constant-time compare at `:338`). The per-request
   check runs over the in-DO key via a DO fetch (`passkeySessionVerify`,
-  `engine/src/sched/scheduler-do-session.ts:388-501`).
+  `engine/src/sched/scheduler-do-session.ts:418-551`).
 - **Identity and epoch only; role is never carried.** The signed body holds a format version,
   the authentication method, the email (an OIDC IdP may not have verified it), the stable subject, the IdP connection id for
   an OIDC or SAML session, a per-email session `epoch`, a per-session id, and the issued-at,
@@ -280,7 +301,7 @@ key-as-argument core the DO drives: `signSession`, `engine/src/admin/session.ts:
   pinned in the token, so a session can never smuggle an elevated role.
 - **Absolute 12-hour TTL.** The session is bounded by an absolute `exp` set once at mint
   (`SESSION_TTL_MS`, `engine/src/admin/session.ts:53`). The absolute expiry is never slid; only
-  `lastSeen` is refreshed (the slide re-mint at `engine/src/sched/scheduler-do-session.ts:491-496`
+  `lastSeen` is refreshed (the slide re-mint at `engine/src/sched/scheduler-do-session.ts:541-546`
   passes the original `iat` and `exp` back into `signSession`), so a leaked cookie is useless past
   the TTL deterministically. `verifySessionClassified` rejects a token at or past its `exp`
   (`engine/src/admin/session.ts:374`) and a token idle past `SESSION_IDLE_MS` (`:464`). The full
@@ -303,7 +324,7 @@ The native session carries five time bounds. Each is a named constant in
 | Absolute lifetime | `SESSION_TTL_MS` (`engine/src/admin/session.ts:53`) | 12 hours | `exp` is set once at mint (`signSession`, `engine/src/admin/session.ts:245`; the `exp` computation at `:250-255`); `verifySessionClassified` rejects a token at or past `exp` (`engine/src/admin/session.ts:374`). |
 | Inactivity timeout | `SESSION_IDLE_MS` (`engine/src/admin/session.ts:59`) | 2 hours | `verifyV3Body` rejects a token whose `lastSeen` is that old (`engine/src/admin/session.ts:464`). Evaluated on every request, independent of the absolute cap. |
 | Slide cadence | `SESSION_SLIDE_MS` (`engine/src/admin/session.ts:71`) | 15 minutes | `slideDue` (`engine/src/admin/session.ts:484`); the DO re-mints with the original `iat` and `exp` preserved, moving only `lastSeen` (`engine/src/sched/scheduler-do-session.ts:541-545`). The slide never extends the absolute lifetime. |
-| Step-up freshness | `STEPUP_FRESH_MS` (`engine/src/admin/session.ts:84`) | 5 minutes | `stepUpCheck` admits a passkey session whose `iat` is younger than this without a fresh assertion (`engine/src/sched/scheduler-do-stepup.ts:221`). An `oidc` or `saml` session qualifies only on passkey self-add and on ending the member's own sessions. |
+| Step-up freshness | `STEPUP_FRESH_MS` (`engine/src/admin/session.ts:84`) | 5 minutes | `stepUpCheck` admits a passkey or `ADMIN_TOKEN`-exchanged session whose `iat` is younger than this without a fresh assertion (`engine/src/sched/scheduler-do-stepup.ts:221`). An `oidc` or `saml` session qualifies only on passkey self-add and on ending the member's own sessions. |
 | Step-up token | `STEPUP_TOKEN_TTL_MS` (`engine/src/admin/session.ts:90`) | 2 minutes | A minted step-up token is single use and consumed at the check. |
 
 **Comparison with NIST SP 800-63B, revision 4.** Revision 4 states its
@@ -337,12 +358,12 @@ does not stand alone. The following controls apply to every native session regar
   carries a single-use step-up token from a fresh passkey assertion
   (`engine/src/sched/scheduler-do-stepup.ts:221-227`). The IdP-established sessions get the
   recency shortcut only when they end their own sessions. A session exchanged from `ADMIN_TOKEN`
-  is exempt, as the bare bearer is. So the actions that matter most are
+  qualifies within 5 minutes of its exchange; the bare bearer is exempt. So the actions that matter most are
   re-authenticated on a 5-minute figure, well inside the AAL3 inactivity figure.
 - The role is re-resolved from the DO role table on every request and is never carried in the token
   (§2.1), so a demotion or removal takes effect on the next request rather than at session end.
 - Epoch revocation kills every session for an identity on its next request: on logout
-  (`passkeySessionLogout`, `engine/src/sched/scheduler-do-session.ts:660`), on offboarding
+  (`passkeySessionLogout`, `engine/src/sched/scheduler-do-session.ts:662`), on offboarding
   (`deleteRole`, `engine/src/sched/scheduler-do-rbac-mutations.ts:230`, the epoch bumps at `:281`
   and `:381-382`), and on a factor change (§2.4). The three termination actions in §2.4 end
   sessions on demand.
@@ -409,7 +430,7 @@ it too, else 403. An Access request with no `Origin` header (a script) and the b
 the check; the cookie-borne methods are named at `engine/src/admin/identity-roles.ts:42-44`. The passkey
 registration routes (`register/begin` and `register/finish`) run before that gate and apply the same rule to a
 cookie-borne caller (whose request needs an `Origin` equal to `CONSOLE_ORIGIN`, so a request with none is refused)
-and to an Access caller (`originFailClass` at `engine/src/admin/router-auth-flow.ts:392`).
+and to an Access caller (`originFailClass` at `engine/src/admin/router-auth-flow.ts:398`).
 
 ### 2.4 Session termination (the passkey session is revocable)
 
@@ -417,14 +438,14 @@ The passkey session is self-contained yet revocable, via a per-email session epo
 signing-key rotation. A monotonic per-email `epoch` counter is stored in the DO
 (`SESSION_EPOCH_PREFIX`, `engine/src/sched/scheduler-do-keys.ts:190`); the token carries the
 epoch at issue, and `passkeySessionVerify` rejects a token whose epoch is below the email's
-current stored value (`engine/src/sched/scheduler-do-session.ts:421-427`). Bumping the epoch
+current stored value (`engine/src/sched/scheduler-do-session.ts:451`). Bumping the epoch
 therefore invalidates every session minted before the bump, with no session store to walk.
 Logout bumps the email's epoch and clears the cookie with the same attributes and `Max-Age=0`
 (`sessionClearCookie`, `engine/src/admin/session.ts:505-507`; route `POST /admin/auth/logout`,
-`handleLogout`, `engine/src/admin/router-auth-flow.ts:281`; `passkeySessionLogout`,
-`engine/src/sched/scheduler-do-session.ts:646-675`). When the revocation is not confirmed (the DO
+`handleLogout`, `engine/src/admin/router-auth-flow.ts:287`; `passkeySessionLogout`,
+`engine/src/sched/scheduler-do-session.ts:662-691`). When the revocation is not confirmed (the DO
 refuses, cannot be reached, or does not answer within 2.5 s), the cookie is still cleared
-and the answer is 503 `{ok:false}` instead of 200 `{ok:true}` (`engine/src/admin/router-auth-flow.ts:347-349`), so the console warns
+and the answer is 503 `{ok:false}` instead of 200 `{ok:true}` (`engine/src/admin/router-auth-flow.ts:353-355`), so the console warns
 that a copy of the session may still work until it expires.
 A native (OIDC, OAuth2 or SAML) session is the exception: its email is what the IdP asserted and may
 be unverified, so its logout moves only its own subject's not-before instant, never the email
@@ -436,24 +457,25 @@ The termination capabilities are:
 - **View own sessions.** `GET /admin/sessions` (the caller's live sessions, per-session ids, coarse provenance). An OIDC, OAuth2 or SAML caller lists and ends only the sessions of its own signed-in subject. A passkey, recovery-code or Access caller lists and ends every session recorded under its email, including a native session of another subject that asserts the same email (`engine/test/validate-session-subject-keyed.ts`)
 - **Terminate one session (self).** `POST /admin/sessions/terminate { sid }` (step-up gated)
 - **Terminate other sessions (self).** `POST /admin/sessions/terminate-others` (step-up gated)
-    (`engine/src/admin/router-account-session.ts:179`) bumps the caller's own epoch and returns a
+    (`engine/src/admin/router-account-session.ts:180`) bumps the caller's own epoch and returns a
   freshly-minted token carrying the new epoch, so the current session stays alive while all
   others die. A native caller instead revokes its own subject's other sessions one by one by id
-  and moves no epoch (`terminateOwnOtherSessions`, `engine/src/sched/scheduler-do-session.ts:556-608`).
+  and moves no epoch (`terminateOwnOtherSessions`, `engine/src/sched/scheduler-do-session.ts:570-622`).
 - **Terminate a member's sessions (admin).** `POST /admin/sessions/terminate-user`
-    (`engine/src/admin/router-account-session.ts:221`) bumps a target email's epoch and the bound
+    (`engine/src/admin/router-account-session.ts:222`) bumps a target email's epoch and the bound
   subject's not-before instant. Gated on `roles.write` re-resolved, and an Owner's sessions may
   be terminated only BY an Owner (`terminateUserSessions`,
-  `engine/src/sched/scheduler-do-session.ts:572-596`).
+  `engine/src/sched/scheduler-do-session.ts:627-653`).
 - **Terminate ALL sessions (owner).** `POST /admin/sessions/terminate-all`
-    (`engine/src/admin/router-account-session.ts:282`) DELETES the session signing key, so every
+    (`engine/src/admin/router-account-session.ts:300`) DELETES the session signing key, so every
   outstanding token fails its next MAC verify and a fresh key is generated on the next issue.
   Gated on `roles.write` re-resolved AND `role === "owner"` (`terminateAllSessions`,
   `engine/src/sched/scheduler-do-session.ts:266-286`).
 - **Revoke a credential.** `POST /admin/passkey/credentials/delete`
-    (`engine/src/admin/router-account-session.ts:94`) removes a WebAuthn credential (the
+    (`engine/src/admin/router-account-session.ts:95`) removes a WebAuthn credential (the
   theft/loss path) and bumps the bound email's session epoch so any session that credential
-  authenticated also dies. Self-service, or by a `roles.write` holder; an Owner's credential
+  authenticated also dies. Self-service, or by a `roles.write` holder (queued for a second approver
+  while Require Approver is on, unless it is the caller's own); an Owner's credential
   requires an Owner caller, and the last credential of the sole Owner is refused so an Owner is
   never locked out of the in-app factor (`revokePasskeyCredential`,
   `engine/src/sched/scheduler-do-recovery.ts:877-929`).
@@ -470,12 +492,12 @@ so changing an authentication factor invalidates outstanding sessions for that e
 | V7.1.1 - Session lifetime documented, with 800-63B justification | Documented (§2.1a) | Inactivity timeout 2 hours (`SESSION_IDLE_MS`, `engine/src/admin/session.ts:59`, enforced at `:464`) and absolute lifetime 12 hours (`SESSION_TTL_MS`, `engine/src/admin/session.ts:53`, enforced at `:374`) are stated with their rationale, the compensating controls they combine with, and the justification for the inactivity deviation from NIST SP 800-63B revision 4 (§2.2.3, §2.3.3), all in §2.1a. Customer statement: docs.downpipes.io/identity-access/session-management. |
 | V7.1.2 - Concurrent session policy documented | Documented (policy: unbounded, revocable en masse) | Allowed: unlimited. Maximum-reached behaviour: none, a further sign-in is always admitted. A sign-in from another browser evicts nothing; a sign-in from a browser that presents a live session cookie ends every session of the account (revokePresentedSession, V7.2.4); the operator reduces the count with terminate-others / terminate-user / terminate-all (§2.4). The V7.4.1 row below carries the mechanism. Customer statement: docs.downpipes.io/identity-access/session-management, "Concurrent sessions". |
 | V7.1.3 - Federated session systems and their coordination documented | Documented (§2.7) | The four systems that mint or manage a session (native OIDC/OAuth2 RP, native SAML SP, Cloudflare Access at the engine, Cloudflare Access at the control-plane admin portal) are tabled in §2.7 with lifetime coordination, termination coordination and the conditions that force re-authentication. Two facts an operator needs are stated there: SAML `SessionNotOnOrAfter` caps the native session and OIDC carries no IdP bound; there is no single logout in either direction. |
-| V7.2.1 / V7.8.1 - Session invalidation on logout | Engine-enforced (passkey); Access-managed (Access) | `POST /admin/auth/logout` bumps the epoch and clears the cookie (`engine/src/admin/router-auth-flow.ts:281`); termination routes (section 2.4) revoke server-side via the epoch/key. Access sign-out remains Access's. |
-| V7.2.2 - Session creation after re-authentication | Engine-enforced (passkey) | A fresh signed token is minted only after a completed sign-in: a WebAuthn login (`passkeySessionIssue`, `engine/src/sched/scheduler-do-session.ts:334-358`), a recovery code, a verified OIDC or SAML response, or the bootstrap-token exchange. A live session the browser presents is ended first (`revokePresentedSession`, `:336`); the role is re-resolved, never carried. Access creates its own session. |
+| V7.2.1 / V7.8.1 - Session invalidation on logout | Engine-enforced (passkey); Access-managed (Access) | `POST /admin/auth/logout` bumps the epoch and clears the cookie (`engine/src/admin/router-auth-flow.ts:287`); termination routes (section 2.4) revoke server-side via the epoch/key. Access sign-out remains Access's. |
+| V7.2.2 - Session creation after re-authentication | Engine-enforced (passkey) | A fresh signed token is minted only after a completed sign-in: a WebAuthn login (`passkeySessionIssue`, `engine/src/sched/scheduler-do-session.ts:334-358`), a recovery code, a verified OIDC or SAML response, or the bootstrap-token exchange. A live session the browser presents is ended first (`revokePresentedSession`, `:367`); the role is re-resolved, never carried. Access creates its own session. |
 | V7.3.1 - Session inactivity timeout | Engine-enforced (native session) | A session is rejected after `SESSION_IDLE_MS` (2 hours, `engine/src/admin/session.ts:59`) of no activity (`engine/src/admin/session.ts:464`), independent of the 12h absolute cap. Activity is recorded as `lastSeen` in the signed V3 body and refreshed by a slide re-mint that preserves the original `iat`/`exp` (so it never extends the absolute cap). Access's own inactivity window stays operator-configured. |
 | V7.3.2 - Absolute session duration limit | Engine-enforced (native session) | Absolute 12-hour TTL set once at mint (`SESSION_TTL_MS`, `engine/src/admin/session.ts:53`; rejected at `:357`). The idle-slide re-mint refreshes `lastSeen` only; it preserves the original `iat`/`exp`, so the absolute cap is never slid forward. Access duration is operator-configured. |
-| V7.4.1 / V7.1.2 - Concurrent session mechanism | Documented (policy: unbounded, revocable en masse) | The engine does NOT cap the NUMBER of concurrent sessions. Allowed: unlimited. Maximum-reached behaviour: none, a further sign-in is always admitted. A sign-in from another browser evicts nothing; a sign-in from a browser that presents a live session cookie ends every session of the account (revokePresentedSession, V7.2.4); the operator reduces the count with terminate-others / terminate-user / terminate-all. EVERY session for an identity is revocable at once via the per-email epoch (`engine/src/sched/scheduler-do-session.ts:451`), the per-subject not-before instant (`:431`) and signing-key rotation (section 2.4). A removed member's or a logged-out identity's sessions all die on their next request (the epoch is bumped on offboarding AND logout). Two sessions for one Owner coexisting, and terminate-others keeping the caller's own, is proved at `engine/test/validate-session.ts:764`. Access concurrency, where used, stays operator-configured. |
-| V7.4.3 / V7.4.5 - Terminate a user's sessions (admin) | Engine-enforced | `terminate-user` (admin, owner-guarded) and `terminate-all` (owner) bump the epoch / rotate the key (`engine/src/sched/scheduler-do-session.ts:613-637`, `:266-286`). |
+| V7.4.1 / V7.1.2 - Concurrent session mechanism | Documented (policy: unbounded, revocable en masse) | The engine does NOT cap the NUMBER of concurrent sessions. Allowed: unlimited. Maximum-reached behaviour: none, a further sign-in is always admitted. A sign-in from another browser evicts nothing; a sign-in from a browser that presents a live session cookie ends every session of the account (revokePresentedSession, V7.2.4); the operator reduces the count with terminate-others / terminate-user / terminate-all. EVERY session for an identity is revocable at once via the per-email epoch (`engine/src/sched/scheduler-do-session.ts:451`), the per-subject not-before instant (`:464`) and signing-key rotation (section 2.4). A removed member's or a logged-out identity's sessions all die on their next request (the epoch is bumped on offboarding AND logout). Two sessions for one Owner coexisting, and terminate-others keeping the caller's own, is proved at `engine/test/validate-session.ts:767`. Access concurrency, where used, stays operator-configured. |
+| V7.4.3 / V7.4.5 - Terminate a user's sessions (admin) | Engine-enforced | `terminate-user` (admin, owner-guarded) and `terminate-all` (owner) bump the epoch / rotate the key (`engine/src/sched/scheduler-do-session.ts:627-653`, `:266-286`). |
 | V7.5.2 - View and terminate any or all active sessions (self), having authenticated again | Engine-enforced | Every mint carries a per-session id and writes a `sessionRef` row; `GET /admin/sessions` lists the caller's live sessions with the presenting one flagged (`engine/src/admin/router-account-session.ts`, `listOwnSessions` in `engine/src/sched/scheduler-do-session.ts`); `POST /admin/sessions/terminate { sid }` ends one session by writing `sessionRevoked:<sid>`, consulted at every verify (`terminateOneSession`, `passkeySessionVerify`); `terminate-others` bumps the caller's epoch and re-issues their current session (`terminateOwnOtherSessions`). For a native (OIDC, OAuth2, SAML) caller the list, the single terminate and terminate-others are scoped to its signed-in subject, and its logout moves only its subject's not-before instant, so an identity asserting another member's email cannot see or end that member's sessions. A passkey, recovery-code or Access caller lists and ends every session recorded under its email, including a native session of another subject that asserts the same email (`engine/test/validate-session-subject-keyed.ts`). Both terminations are in `STEPUP_SUBS` (`engine/src/admin/router-core.ts`), so a stale session completes a passkey assertion first. |
 | V7.5.1 - Session token properties (length, entropy, unpredictability) | Engine-enforced (passkey) | The session is a server-signed HMAC over a 32-byte CSPRNG key (`SESSION_KEY_BYTES`, `engine/src/admin/session.ts:96`; `engine/src/sched/scheduler-do-session.ts:188-220`), not a guessable bearer. The Access JWT is RS256, verified not generated. |
 | V7.6.1 - RP/IdP session lifetime and termination behave as documented | Engine-enforced and documented (§2.7) | SAML: the native `exp` is `min(now + SESSION_TTL_MS, SessionNotOnOrAfter)` (`engine/src/admin/saml/assertion.ts:277-278` reads the bound, `engine/src/sched/scheduler-do-idp.ts:553-554` hands it on, `engine/src/admin/session.ts:254` takes the minimum); a present-but-unreadable bound is read as no bound and recorded as `sso-session-cap-dropped` (`engine/src/admin/saml/assertion.ts:283`). OIDC/OAuth2: no IdP bound is passed (`engine/src/sched/scheduler-do-idp.ts:1012`), so the 12-hour cap, the 2-hour idle bound and the revocation axes are the only re-authentication triggers. Access: `verifyAccessJWT` checks `exp` and `nbf` on every request (`engine/src/admin/access.ts:288-289`); the passkey session's absolute `exp` is checked at `engine/src/admin/session.ts:374`. Tests: `engine/test/validate-saml-assertion.ts:268`, `engine/test/validate-cov-sched-scheduler-do-idp.ts:293`. Customer statement: docs.downpipes.io/identity-access/session-management. |
@@ -544,10 +566,10 @@ The contextual attributes the engine evaluates for authentication and authorizat
   passes `requireStepUp` (`engine/src/admin/router-core.ts:612`) before it is dispatched
   (`engine/src/admin/router.ts:577-583`). Three further legs call `requireStepUp` directly because a
   static route string cannot match them: the config-change approve leg (`engine/src/admin/router.ts:626`),
-  the owner-action approve leg (`engine/src/admin/router.ts:673`) and the restore apply leg
+  the owner-action approve leg (`engine/src/admin/router.ts:697`) and the restore apply leg
   (`engine/src/admin/router-restore.ts:275`). Two sign-in-flow routes also call `requireStepUp`
-  inline: recovery-code regeneration (`engine/src/admin/router-auth-flow.ts:158`) and passkey
-  self-add (`engine/src/admin/router-auth-flow.ts:443`). The control adapts to the risk of the
+  inline: recovery-code regeneration (`engine/src/admin/router-auth-flow.ts:164`) and passkey
+  self-add (`engine/src/admin/router-auth-flow.ts:449`). The control adapts to the risk of the
   operation.
 - **Source network address.** The router reads the edge-injected `CF-Connecting-IP` header and the
   engine uses it in five ways, each a row of the decision table below: the per-IP throttle on the
@@ -579,12 +601,12 @@ caller or, for notify, to the operator.
 | Session inactivity | `verifySessionClassified`, `engine/src/admin/session.ts:464`, on every cookie-session request | `lastSeen` older than `SESSION_IDLE_MS` (2 h, `engine/src/admin/session.ts:59`) | deny: `session-fault-idle`, answered 401 `unauthorised` (`engine/src/admin/router.ts:386`); the operator signs in again |
 | Action sensitivity | `requireStepUp` (`engine/src/admin/router-core.ts:612`), gated once before the main switch (`engine/src/admin/router.ts:581-583`) and directly on the three dynamic legs named above | the route is in `STEPUP_SUBS` (49 routes, `engine/src/admin/router-core.ts:454`) and the caller holds no passkey proof fresher than `STEPUP_FRESH_MS` (5 min, `engine/src/admin/session.ts:84`) and presents no single-use step-up token, which lives `STEPUP_TOKEN_TTL_MS` (2 min, `engine/src/admin/session.ts:90`); an Access caller is judged on the assertion's issued-at against the same 5 min; an OIDC or SAML session must assert a passkey, except when it ends its own sessions (section 2.5) | challenge: 401 with `stepUpRequired` true in the body (`engine/src/admin/router-core.ts:653`; with `reauth: "access"` for an Access caller, `engine/src/admin/router-core.ts:618`); the `ADMIN_TOKEN` method is exempt, as the bare bearer and as its exchanged session; fails closed when the DO check is unavailable (`stepup-check-unavailable`, `engine/src/admin/router-core.ts:651`) |
 | Source IP on the sign-in ceremonies (`/admin/auth/*`, `/admin/oidc/*`, `/admin/saml/*`, all unauthenticated) | `authRateLimited` (`engine/src/admin/router-core.ts:675`), keyed `ip:<source group>` with the cap `AUTH_RATE_LIMIT_MAX_PER_WINDOW` (`engine/src/admin/router-core.ts:687`), counted by the DO `rateCheck` (`engine/src/sched/scheduler-do.ts:813`) | more than `AUTH_RATE_LIMIT_MAX_PER_WINDOW` requests in one `RATE_LIMIT_WINDOW_MS` window: 30 per 60 s (`engine/src/sched/scheduler-do-limits.ts:673`; window `engine/src/sched/scheduler-do-limits.ts:652`) | deny: 429 with `Retry-After` (`rateLimitedResponse`, `engine/src/admin/router-core.ts:320`); fails closed: only `allowed === true` admits (`engine/src/admin/router-core.ts:695`) and a limiter outage also answers 429 (`engine/src/admin/router-core.ts:695`) |
-| Source IP and target email on the recovery-code sign-in (`POST /admin/auth/recovery`) | `recoveryRecover` derives `emailKey` and `ipKey` (`engine/src/sched/scheduler-do-recovery.ts:368-369`); `emailKey` is `email:<email>:<source group>` (group `none` with no address) and `ipKey` is `ip:<source group>`, as above, with every request that has no address sharing the one `ip:none` bucket; the email is trimmed and lower-cased, so one address in any case or spacing shares one row, and an address longer than `RECOVERY_EMAIL_MAX_LENGTH` (254 characters, `engine/src/sched/scheduler-do-limits.ts:996`) takes the one shared `email:_invalid:<source group>` row and still consumes the per-IP token; a new email row is written only after its source group passes the per-IP bucket (`recoveryRateRowLive`, `engine/src/sched/scheduler-do-recovery.ts:555`), so one source group adds at most `RECOVERY_RATE_MAX_PER_IP` email rows per window; `recoveryRateAllow` checks both (`engine/src/sched/scheduler-do-recovery.ts:523`) under the `RECOVERY_RATE_PREFIX` storage prefix `recovery-rate:` (`engine/src/sched/scheduler-do-limits.ts:745`) | `RECOVERY_RATE_MAX_PER_IP`: 5 per 60 s per IP, and `RECOVERY_RATE_MAX_PER_EMAIL`: 5 per 60 s per email and source group (`engine/src/sched/scheduler-do-limits.ts:747-748`); both buckets must admit | deny: one generic 401 `unauthorised` with no `Retry-After` (`engine/src/admin/router-auth-flow.ts:82`), so no oracle separates a throttle from a wrong code; fails closed on a limiter fault (`recovery-limiter-unavailable`, `engine/src/sched/scheduler-do-recovery.ts:547-550`); the ceremony also passes the per-IP sign-in throttle above first |
+| Source IP and target email on the recovery-code sign-in (`POST /admin/auth/recovery`) | `recoveryRecover` derives `emailKey` and `ipKey` (`engine/src/sched/scheduler-do-recovery.ts:368-369`); `emailKey` is `email:<email>:<source group>` (group `none` with no address) and `ipKey` is `ip:<source group>`, as above, with every request that has no address sharing the one `ip:none` bucket; the email is trimmed and lower-cased, so one address in any case or spacing shares one row, and an address longer than `RECOVERY_EMAIL_MAX_LENGTH` (254 characters, `engine/src/sched/scheduler-do-limits.ts:996`) takes the one shared `email:_invalid:<source group>` row and still consumes the per-IP token; a new email row is written only after its source group passes the per-IP bucket (`recoveryRateRowLive`, `engine/src/sched/scheduler-do-recovery.ts:555`), so one source group adds at most `RECOVERY_RATE_MAX_PER_IP` email rows per window; `recoveryRateAllow` checks both (`engine/src/sched/scheduler-do-recovery.ts:523`) under the `RECOVERY_RATE_PREFIX` storage prefix `recovery-rate:` (`engine/src/sched/scheduler-do-limits.ts:745`) | `RECOVERY_RATE_MAX_PER_IP`: 5 per 60 s per IP, and `RECOVERY_RATE_MAX_PER_EMAIL`: 5 per 60 s per email and source group (`engine/src/sched/scheduler-do-limits.ts:747-748`); both buckets must admit | deny: one generic 401 `unauthorised` with no `Retry-After` (`engine/src/admin/router-auth-flow.ts:88`), so no oracle separates a throttle from a wrong code; fails closed on a limiter fault (`recovery-limiter-unavailable`, `engine/src/sched/scheduler-do-recovery.ts:547-550`); the ceremony also passes the per-IP sign-in throttle above first |
 | Source IP on the break-glass bearer (`ADMIN_TOKEN` compare) | `adminTokenRateLimitedViaDO` (`engine/src/admin/router-session.ts:338`), keyed `admin-token-ip:<source group>` with the cap `ADMIN_TOKEN_RATE_LIMIT_MAX_PER_WINDOW` (`engine/src/admin/router-session.ts:344`), consulted inside `authorise` before the token compare | more than `ADMIN_TOKEN_RATE_LIMIT_MAX_PER_WINDOW` attempts in one window: 10 per 60 s (`engine/src/sched/scheduler-do-limits.ts:682`) | deny: 429 with `Retry-After` set to the full window (`adminTokenThrottledResponse`, `engine/src/admin/router-core.ts:344`; answered at `engine/src/admin/router.ts:364`); fails closed on a limiter fault (`admin-token-ratelimited-unavailable`, `engine/src/admin/router-session.ts:370-378`) |
 | Verified caller identity on a mutating route | `rateLimited` (`engine/src/admin/router-core.ts:349`) after the route reads its body; keyed in the `sub:` namespace by `rateLimitKey`, with the bare token sharing one `token` bucket (`engine/src/admin/router-core.ts:264-265`) | more than `RATE_LIMIT_MAX_PER_WINDOW` mutating requests in one window: 120 per 60 s (`engine/src/sched/scheduler-do-limits.ts:659`) | deny: 429 with `Retry-After` (`rateLimitedResponse`, `engine/src/admin/router-core.ts:320`); fail open: a malformed verdict or an unavailable limiter admits the request and records `limiter-verdict-malformed` (`engine/src/admin/router-core.ts:368`, `engine/src/admin/router-core.ts:387`) |
 | Request Origin on a mutating cookie-session request, or on a mutating Access request that carries an `Origin` header | `originFailClass` against `CONSOLE_ORIGIN` before any body read (`engine/src/admin/router.ts:470`) | for a cookie session: the `Origin` header is absent, or differs from `CONSOLE_ORIGIN`, or `CONSOLE_ORIGIN` is unset; for Access: an `Origin` header is present and differs from `CONSOLE_ORIGIN`, or `CONSOLE_ORIGIN` is unset | deny: 403 `csrf origin check failed` (`engine/src/admin/router.ts:488`); the engine does not run this check for the bare bearer or for an Access request with no `Origin` header |
 | Absent `CF-Connecting-IP` on the sign-in ceremonies and the bearer compare | `authRateLimited` (`engine/src/admin/router-core.ts:675-683`) and `adminTokenRateLimitedViaDO` (`engine/src/admin/router-session.ts:340-341`) | the header is missing or empty | allow, with no throttle bucket. The Cloudflare edge sets `CF-Connecting-IP` on every request it proxies (overwriting any client value), on a custom domain and a `workers.dev` hostname alike, so a real edge request carries it. Its absence means a non-edge or local context (a validator), not a stripped header. Failing closed here would buy zero production security while bucketing every header-less local caller into one shared key. This is the V2.4.1 / V8.1.4 accept decision |
-| Source IP prefix on a proven sign-in (R6, opt-in) | `recordSignInContext` (`engine/src/sched/scheduler-do-session.ts:299`), reached through `POST /signin-context` (`engine/src/sched/scheduler-do-routing-identity.ts:41`) from `fireSignInContextCheck` after a passkey login (`engine/src/admin/router-auth-flow.ts:737`), and inside the DO success block for an OIDC or SAML login; only when `getNotifyNewSignInContext` is true (`engine/src/sched/scheduler-do-org-policy.ts:123`) | `coarseSignInPrefix` reduces the address to an IPv4 /24 or IPv6 /48 prefix (`engine/src/admin/sign-in-context.ts:41`); the prefix is absent from the operator's seen-set, which `evaluateSignInContext` (`engine/src/admin/sign-in-context.ts:148`) prunes to `SEEN_CONTEXT_TTL_MS` (90 days, `engine/src/admin/sign-in-context.ts:28`) and caps at `SEEN_CONTEXT_CAP` (10 prefixes, `engine/src/admin/sign-in-context.ts:20`) | notify only: the `sign-in-new-context` alert, which carries no address; the sign-in is never delayed or refused; the raw IP is used in memory to derive the prefix and is never stored. Deleting a member's role deletes their seen-set. It also deletes every IdP group record that names their address. The scheduler alarm deletes a group record not refreshed for 90 days. |
+| Source IP prefix on a proven sign-in (R6, opt-in) | `recordSignInContext` (`engine/src/sched/scheduler-do-session.ts:299`), reached through `POST /signin-context` (`engine/src/sched/scheduler-do-routing-identity.ts:42`) from `fireSignInContextCheck` after a passkey login (`engine/src/admin/router-auth-flow.ts:743`), and inside the DO success block for an OIDC or SAML login; only when `getNotifyNewSignInContext` is true (`engine/src/sched/scheduler-do-org-policy.ts:123`) | `coarseSignInPrefix` reduces the address to an IPv4 /24 or IPv6 /48 prefix (`engine/src/admin/sign-in-context.ts:41`); the prefix is absent from the operator's seen-set, which `evaluateSignInContext` (`engine/src/admin/sign-in-context.ts:148`) prunes to `SEEN_CONTEXT_TTL_MS` (90 days, `engine/src/admin/sign-in-context.ts:28`) and caps at `SEEN_CONTEXT_CAP` (10 prefixes, `engine/src/admin/sign-in-context.ts:20`) | notify only: the `sign-in-new-context` alert, which carries no address; the sign-in is never delayed or refused; the raw IP is used in memory to derive the prefix and is never stored. Deleting a member's role deletes their seen-set. It also deletes every IdP group record that names their address. The scheduler alarm deletes a group record not refreshed for 90 days. |
 
 The step-up gated routes in `STEPUP_SUBS` are: `/restore/approve`, `/keys/install`, `/keys/rotate`,
 `/keys/add-operational`, `/keys/add-config-recovery`, `/keys/break-glass-only`, `/posture/accept`, `/posture/unaccept`,
@@ -739,7 +761,7 @@ configured, the response says the link was withheld, and the member re-enrols wi
 code. Only a first-time grant returns the link to the granting operator. Every enrolment through
 an invite writes a `passkey-invite-enrol` audit row
 (`engine/src/sched/scheduler-do-passkey.ts:571`) and raises the role-change alert
-(`engine/src/admin/router-auth-flow.ts:642`). So an operator cannot use a re-invite to enrol a
+(`engine/src/admin/router-auth-flow.ts:648`). So an operator cannot use a re-invite to enrol a
 key in an existing member's name without the member's email.
 
 **What this is not.** Two other credentials in this codebase are also named "break-glass", and
@@ -768,14 +790,14 @@ attacker must clear and grants no authority the roster does not already confer.
 | V6.3.3 - Multi-factor / phishing-resistant authentication | 1.1, 2.5 | first-party WebAuthn passkeys, user verification mandatory (`passkey.ts:278`, `:353`). |
 | V6.5.x - Recovery / lookup-secret factor | 2.5 | single-use, salted-hash recovery codes (`recovery.ts:60`, `:66-70`). |
 | V6.4.4 - Re-proofing at factor loss | 3a | recovery-code sign-in re-proofs through the same live roster gate a fresh enrolment uses and grants only the identity's existing role; passkey re-enrolment after recovery is refused unless the roster still accounts for the email (`scheduler-do-passkey.ts:288-292`). |
-| V10.3.3 - Identity-provider group/role binding | 1.4 | additive group-to-role mapping, capped below owner, enforced in the scheduler DO (`setGroupRole`, `engine/src/sched/scheduler-do-rbac-mutations.ts:414`, the owner refusal at `:406`; `capGroupRole`, `engine/src/sched/scheduler-do-rbac.ts:389-399`). |
+| V10.3.3 - Identity-provider group/role binding | 1.4 | additive group-to-role mapping, capped below owner, enforced in the scheduler DO (`setGroupRole`, `engine/src/sched/scheduler-do-rbac-mutations.ts:414`, the owner refusal at `:442`; `capGroupRole`, `engine/src/sched/scheduler-do-rbac.ts:389-399`). |
 | V10.5.2 - Stable, unique identity key (iss+sub) | 1.2, 1.4 | authority keys on the immutable subject (`role:sub:<subject>`, `identity.ts:272`); email is display/audit only and a recycled email cannot inherit a role (`engine/src/sched/scheduler-do-rbac-authority.ts:83-141`, `roleForCaller`). |
 | V7.1.1 - Session lifetime documented, with 800-63B justification | 2.1a | 12-hour absolute lifetime and 2-hour inactivity timeout stated with rationale and compensating controls; the inactivity deviation from NIST SP 800-63B revision 4 (§2.2.3, §2.3.3) is justified in §2.1a. |
 | V7.1.2 - Concurrent session policy documented | 2.5 | unlimited concurrent sessions, no maximum-reached behaviour, count reduced only by a termination action. |
 | V7.1.3 - Federated session systems and coordination documented | 2.7 | the four session-minting systems, their lifetime and termination coordination, and the re-authentication conditions are tabled in §2.7. |
 | V7.2.2 / V7.3.2 / V7.5.1 - Session lifecycle | 2.1, 2.3, 2.5 | Passkey session: server-verified `__Host-` cookie, absolute 12h TTL, expiry checked each request (`session.ts:53`, `:357`). Access session controls remain Access-managed. |
 | V7.6.1 - RP/IdP session lifetime and termination behave as documented | 2.5, 2.7 | SAML sessions are capped at `SessionNotOnOrAfter` (`saml/assertion.ts:277-278`, `session.ts:254`). OIDC sessions carry no IdP bound (`scheduler-do-idp.ts:1012` passes none; the comment at `scheduler-do-idp.ts:455-458` records id_token-exp capping as a recorded, unbuilt follow-up), so an OIDC-federated session runs to the flat 12-hour cap regardless of a shorter upstream bound, with no re-authentication forced when that bound is reached. Both facts are stated on the customer session-management page. Accepted with reason pending the fix: thread the id_token `exp` into `nativeSessionIssue` the way the SAML ACS already does. |
-| V7.4.3 / V7.4.5 - Terminate a user's sessions (admin) | 2.4 | `terminate-user` / `terminate-all` bump the epoch / rotate the key (`engine/src/sched/scheduler-do-session.ts:613-637`, `:266-286`). |
+| V7.4.3 / V7.4.5 - Terminate a user's sessions (admin) | 2.4 | `terminate-user` / `terminate-all` bump the epoch / rotate the key (`engine/src/sched/scheduler-do-session.ts:627-653`, `:266-286`). |
 | V7.5.2 - View and terminate any or all active sessions (self), having authenticated again | 2.4 | `GET /admin/sessions` lists the caller's live sessions by per-session id; `POST /admin/sessions/terminate` ends one and `terminate-others` ends the rest, both step-up gated (`engine/src/admin/router-account-session.ts`, `engine/src/sched/scheduler-do-session.ts`, `STEPUP_SUBS` in `engine/src/admin/router-core.ts`). |
 | V8.1.3 - Documented contextual attributes for security decisions | 2.6 | the attributes evaluated (session age and inactivity, connection identity, request origin, subject continuity, action sensitivity, source IP) and the attributes not evaluated (time of day, location, IP reputation, device) are defined in section 2.6, with a `file:line` for each use. |
 | V8.1.4 - Attributes, thresholds and actions for contextual decisions | 2.6 | the contextual decision table in section 2.6 states, per factor, where it is evaluated, the threshold rendered from the exported constant, and the action taken (allow, deny, step-up challenge, notify). `engine/test/validate-contextual-authz-docs-parity.ts` holds the table to the code. |

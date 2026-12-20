@@ -202,14 +202,14 @@ is a defect in all of it.
   role change takes effect immediately and a stale capability cannot be replayed.
 - The audit chain is append-only through one internal path: no external caller can inject an entry,
   and every entry is hash-chained to its predecessor. The chain is tamper-**evident** rather than
-  tamper-proof, as `logging-inventory.md` and the accepted-risk register state.
+  tamper-proof, as `logging-inventory.md` states.
 - Security-sensitive changes require step-up re-authentication, and the admin retention-prune apply
   route additionally requires a dual-control approval bound to that exact plan. The scheduled prune
   deletes only when a downpipe's `retention.enforce` is on, and arming that, or widening an armed
   policy, needs `restore.apply` (`src/sched/scheduler-do.ts:424`). While someone other than the editor
   holds `restore.approve`, that edit is queued as a pending change (202) and applies only when a
-  different holder of `restore.approve` approves it (`src/sched/scheduler-do-change-control.ts:488`,
-  `:640`). The cron reads only the stored config, so a queued arm prunes nothing. The break-glass
+  different holder of `restore.approve` approves it (`src/sched/scheduler-do-change-control.ts:495`,
+  `:648`). The cron reads only the stored config, so a queued arm prunes nothing. The break-glass
   token, or an editor whom nobody else could approve, applies it at once; that writes a
   `retention-armed-alone` audit row and raises the `retention-armed-alone` alert (warning).
 - A restore, retention-prune, owner-action or config-change approval is refused with a 429 and a

@@ -5,9 +5,7 @@
 // form CF_CONFIG_SURFACES. See cf-config-registry.ts for the full restoreTier / fail-open contract.
 
 import { writeSingleObject } from "./cf-config-write-settings.ts";
-import { expandRulesets, list, listCapped, listWithSub, one, paginate, type CfConfigSurface, type ConfigWriteResult } from "./cf-config-core.ts";
-import { classifyCfWriteSkip } from "./cf-config-fault.ts";
-import type { ConfigChange } from "./cf-config-shared.ts";
+import { expandRulesets, list, listCapped, listWithSub, one, paginate, type CfConfigSurface } from "./cf-config-core.ts";
 import { writeAccountRuleLists, writeDns, writeFirewallAccessRules, writePageRules, writeRulesets } from "./cf-config-write.ts";
 import { writeEmailRouting } from "./cf-config-write-email-routing.ts";
 
@@ -30,49 +28,21 @@ export const CF_CONFIG_SURFACES_CORE: CfConfigSurface[] = [
     id: "zone-settings",
     scope: "zone",
     restoreTier: "idempotent",
+    capturedNotRestorable:
+      "zone settings are captured and verified, not restorable in-console: the engine does not write them back. Re-apply each setting by replay via the Cloudflare API from the verified snapshot, or in the dashboard",
     read: one((i) => `/zones/${i.zoneId}/settings`),
-    write: async (api, ids, data, opts, meter) => {
-      // Read CURRENT settings, diff against the snapshot: only EDITABLE settings whose value
-      // actually changed are touched. Apply each individually (PATCH /settings/{id}) so one
-      // un-settable field (ACM-gated ciphers, log_to_cloudflare, ...) skips itself, not the rest.
-      meter?.spend(1, "cfApiRead");
-      const current = (await api.get(`/zones/${ids.zoneId}/settings`)) as Array<{ id?: unknown; value?: unknown }>;
-      const curById = new Map<string, string>();
-      for (const c of current) if (typeof c?.id === "string") curById.set(c.id, JSON.stringify(c.value ?? null));
-      const changes: ConfigChange[] = [];
-      const toApply: Array<{ id: string; value: unknown }> = [];
-      for (const s of Array.isArray(data) ? data : []) {
-        const setting = s as { id?: unknown; value?: unknown; editable?: unknown };
-        if (typeof setting?.id !== "string" || setting.editable === false || setting.value === undefined) continue;
-        const to = JSON.stringify(setting.value);
-        const from = curById.get(setting.id);
-        if (from === to) continue; // unchanged: never touched
-        changes.push({ path: setting.id, action: from === undefined ? "add" : "change", from: from ?? "", to });
-        toApply.push({ id: setting.id, value: setting.value });
-      }
-      const skipped: ConfigWriteResult["skipped"] = [];
-      let applied = 0;
-      if (!opts.dryRun) {
-        for (const it of toApply) {
-          try {
-            meter?.spend(1);
-            await api.send("PATCH", `/zones/${ids.zoneId}/settings/${it.id}`, { value: it.value });
-            applied++;
-          } catch (e) {
-            // An un-settable zone setting (an ACM-gated cipher, a plan-gated feature) skips itself.
-            // The class says WHICH, so "WAF restore silently applied 0 rulesets on a downgraded plan" reads
-            // as `entitlement` rather than as an anonymous integer.
-            skipped.push({ path: it.id, reason: (e as Error).message.replace(/^Cloudflare API [A-Z]+ [^:]+:\s*/, "").slice(0, 120), cls: classifyCfWriteSkip(e) });
-          }
-        }
-      }
-      return { changes, applied, skipped };
-    },
   },
   { id: "managed-headers", scope: "zone", restoreTier: "idempotent", read: one((i) => `/zones/${i.zoneId}/managed_headers`), write: writeSingleObject((i) => `/zones/${i.zoneId}/managed_headers`, "PATCH", "managed-headers") },
   { id: "url-normalization", scope: "zone", restoreTier: "idempotent", read: one((i) => `/zones/${i.zoneId}/url_normalization`), write: writeSingleObject((i) => `/zones/${i.zoneId}/url_normalization`, "PUT", "url-normalization", { keep: ["scope"] }) },
   // ---- zone: rules & WAF ----
-  { id: "rulesets", scope: "zone", restoreTier: "idempotent", read: expandRulesets("zone"), write: writeRulesets("zone") },
+  {
+    id: "rulesets",
+    scope: "zone",
+    restoreTier: "idempotent",
+    capturedNotRestorable:
+      "zone WAF and other zone rulesets are captured and verified, not restorable in-console: the engine does not write them back. Re-apply each ruleset by replay via the Cloudflare API from the verified snapshot, or in the dashboard",
+    read: expandRulesets("zone"),
+  },
   { id: "page-rules", scope: "zone", restoreTier: "idempotent", read: list((i) => `/zones/${i.zoneId}/pagerules`), write: writePageRules },
   { id: "firewall-access-rules", scope: "zone", restoreTier: "idempotent", read: list((i) => `/zones/${i.zoneId}/firewall/access_rules/rules`), write: writeFirewallAccessRules("zone") },
   { id: "filters", scope: "zone", restoreTier: "idempotent", read: list((i) => `/zones/${i.zoneId}/filters`) },

@@ -18,6 +18,7 @@ import type { AdminCounterName } from "./diag-records.ts";
 import type { PostureRegression } from "./posture.ts";
 import { type AlertClass, alertEmissionCounter, alertEmissionCounterAdmitted, type AlertEmissionStage } from "./posture-counters.ts";
 import { doURL } from "../do-url.ts";
+import { sendFallbackAlert } from "./alert-fallback.ts";
 import { noteSiteFault } from "./site-faults.ts"; import { readJsonOrNull } from "../util/json-body.ts";
 
 // nowStamp is the millisecond-precision ISO timestamp the notify emissions carry.
@@ -63,7 +64,53 @@ function nowStamp(): string {
 // keep-alive at the call site mean anything. bumpAdminCounters swallows its own faults, so awaiting this can
 // never throw into an alert path that is contracted to be fail-open.
 function noteEmissionFailure(scheduler: DurableObjectStub, cls: AlertClass, stage: AlertEmissionStage): Promise<void> {
-  return bumpAdminCounter(scheduler, alertEmissionCounter(cls, stage) as AdminCounterName);
+  return settleWithin(bumpAdminCounter(scheduler, alertEmissionCounter(cls, stage) as AdminCounterName));
+}
+
+// SCHEDULER_CALL_TIMEOUT_MS bounds every scheduler call an alert path WAITS on before it can reach the fallback
+// email. A scheduler that throws reaches the catch at once; one that accepts the request and never answers does
+// not, so without a bound the alert would wait on it for as long as the Worker lives.
+export const SCHEDULER_CALL_TIMEOUT_MS = 5_000;
+
+// THE WORST CASE AGAINST THE waitUntil BUDGET. An alert runs inside waitUntil, which Cloudflare ends 30 s after the
+// response. With every scheduler call hanging, an alert waits on at most three bounds in a row:
+//   resolve path:      resolve call 5 s + failure counter 5 s                                       = 10 s
+//   outer-limit path:  bound read 5 s + resolve call 5 s + resolve-stage counter 5 s = 15 s; the latch counter write starts as the bound read fails and runs alongside
+// plus one email send, well inside 30 s. The fallback email is sent after the resolve bound and before every
+// counter write, so it goes out at 10 s on the outer-limit path and at 5 s on the resolve path, not at the end.
+// A history record call (after a delivery) adds one more bound, 5 s, to the path that reached it.
+//
+// boundedCall rejects when the work has not settled within SCHEDULER_CALL_TIMEOUT_MS, and aborts the signal it gave
+// the work, so a fetch that is still pending is cancelled and not left holding the isolate. The caller treats the
+// rejection like any other scheduler failure.
+async function boundedCall<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("scheduler call timed out"));
+    }, SCHEDULER_CALL_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([run(controller.signal), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// settleWithin resolves when the work settles or SCHEDULER_CALL_TIMEOUT_MS passes, whichever is first. It is for
+// the failure counters, which swallow their own faults and so only ever need a limit on how long they hold the alert.
+async function settleWithin(work: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, SCHEDULER_CALL_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function routeEmission(env: Env, scheduler: DurableObjectStub, emission: NotifyEmission, cls: AlertClass, label: string): Promise<void> {
@@ -71,10 +118,15 @@ async function routeEmission(env: Env, scheduler: DurableObjectStub, emission: N
   let egressAllowlist: string[] | undefined;
   let rejected = false;
   try {
-    const resolveResp = await scheduler.fetch(doURL("/notify/resolve"), {
-      method: "POST",
-      body: JSON.stringify({ emission }),
-      headers: { "content-type": "application/json" },
+    // The call and the body read share one bound: a DO that answers the headers and never the body also hangs here.
+    const parsed = await boundedCall(async (signal) => {
+      const resolveResp = await scheduler.fetch(doURL("/notify/resolve"), {
+        method: "POST",
+        body: JSON.stringify({ emission }),
+        headers: { "content-type": "application/json" },
+        signal,
+      });
+      return (await resolveResp.json()) as { now?: NotifyChannel[]; emission?: NotifyEmission | null; egressAllowlist?: unknown };
     });
     // READ THE VERDICT, NOT JUST THE CHANNEL LIST. resolveNotify answers {now:[], digestedCount:0,
     // emission:null} when parseEmission REJECTS the emission -- BEFORE a single rule or channel is consulted --
@@ -82,7 +134,6 @@ async function routeEmission(env: Env, scheduler: DurableObjectStub, emission: N
     // with a live channel AND a matching rule would get the row that says "wire a rule", and no rule change
     // could ever help, because the alert never reached rule matching at all. The discriminator sits in the
     // response and must be read, not discarded.
-    const parsed = (await resolveResp.json()) as { now?: NotifyChannel[]; emission?: NotifyEmission | null; egressAllowlist?: unknown };
     if (!Array.isArray(parsed.now)) throw new Error("resolve answered no channel list");
     now = parsed.now;
     // A send needs its list: an answer without one throws into the resolve-failure path below, so nothing is sent.
@@ -92,8 +143,14 @@ async function routeEmission(env: Env, scheduler: DurableObjectStub, emission: N
     // The alert died BEFORE any channel was chosen. It is fully fail-open (the caller's operation already
     // succeeded and must not be undone by an alerting fault), which is exactly why this needed a counter: the
     // throw was swallowed by the caller's guard and the alert simply never happened.
+    //
+    // The failure counter lives on the same scheduler, so when the scheduler is the thing that is down the alert
+    // would leave only the log line below. The fallback emails it from the Worker to ALERT_FALLBACK_EMAIL_TO
+    // (off when unset) and records the outcome in the isolate ledger. It never throws. It runs BEFORE the counter
+    // write, because a scheduler that hangs instead of throwing would hold that write and the email with it.
+    const fallback = await sendFallbackAlert(env, emission, e);
+    log("error", `${label} resolve failed (non-critical), fallback email ${fallback}: ${(e as Error).message}`);
     await noteEmissionFailure(scheduler, cls, "resolve");
-    log("error", `${label} resolve failed (non-critical): ${(e as Error).message}`);
     return;
   }
   if (rejected) {
@@ -124,31 +181,39 @@ async function routeEmission(env: Env, scheduler: DurableObjectStub, emission: N
   //
   // Now: a non-2xx, a throw, AND a 200 that recorded nothing (or skipped a row) all count. `recorded === 0` with
   // records to write is the drop; `skipped > 0` is a partial drop, which is the same fact for the rows that fell.
-  await scheduler.fetch(doURL("/notify/record"), {
-    method: "POST",
-    body: JSON.stringify({ emission, records }),
-    headers: { "content-type": "application/json" },
-  }).then(async (resp) => {
-    if (!resp.ok) {
+  //
+  // The call and the body read share one bound (SCHEDULER_CALL_TIMEOUT_MS): a record call that never answers counts
+  // as a failed record, so a hanging scheduler cannot hold the alert open after the channels were told.
+  try {
+    const answer = await boundedCall(async (signal) => {
+      const resp = await scheduler.fetch(doURL("/notify/record"), {
+        method: "POST",
+        body: JSON.stringify({ emission, records }),
+        headers: { "content-type": "application/json" },
+        signal,
+      });
+      if (!resp.ok) return { refused: resp.status } as const;
+      return { body: (await readJsonOrNull(resp)) as { recorded?: unknown; skipped?: unknown } | null } as const;
+    });
+    if ("refused" in answer) {
       await noteEmissionFailure(scheduler, cls, "record");
-      log("error", `${label} history record refused (non-critical): the DO answered ${resp.status}`);
+      log("error", `${label} history record refused (non-critical): the DO answered ${answer.refused}`);
       return;
     }
-    const body = (await readJsonOrNull(resp)) as { recorded?: unknown; skipped?: unknown } | null;
-    const recorded = typeof body?.recorded === "number" ? body.recorded : -1;
-    const skipped = typeof body?.skipped === "number" ? body.skipped : 0;
+    const recorded = typeof answer.body?.recorded === "number" ? answer.body.recorded : -1;
+    const skipped = typeof answer.body?.skipped === "number" ? answer.body.skipped : 0;
     // A body the engine cannot read at all (recorded === -1) is itself a lost history write: count it rather
     // than assume the rows landed.
     if (recorded < records.length || skipped > 0) {
       await noteEmissionFailure(scheduler, cls, "record");
       log("error", `${label} history rows were dropped by the DO (non-critical): recorded ${recorded} of ${records.length}`);
     }
-  }).catch(async (e: unknown) => {
+  } catch (e) {
     // The alert may well have been DELIVERED and the pack's notify history has no row for it, so "was our
     // critical alert delivered?" is unanswerable from the bundle in exactly the case that matters.
     await noteEmissionFailure(scheduler, cls, "record");
     log("error", `${label} history record failed (non-critical): ${(e as Error).message}`);
-  });
+  }
 }
 
 // routePostureRegressions routes the detected posture regressions through the two-phase notify path
@@ -203,6 +268,66 @@ export async function routeRecoveryAlert(
   // would also assert a fact neither event establishes on its own: a lawful owner break-glass with no
   // channel wired must not be filed as "recovery-abuse".
   await routeEmission(env, scheduler, emission, event === "recovery-code-used" ? "recovery-code-used" : "recovery-code-abuse", "recovery-code alert");
+}
+
+
+// RECOVERY_OUTER_ALERT_KEY is the rate-check bucket that bounds the outer-limit abuse alert to ONE per
+// window across every source (the DO's fixed window is 60 seconds). Its own key namespace: it shares nothing
+// with the per-IP "ip:" bucket, so sign-in traffic cannot spend it and it is not counted as a sign-in 429.
+const RECOVERY_OUTER_ALERT_KEY = "recovery-outer-alert";
+
+// routeRecoveryOuterLimitAlert raises recovery-code-abuse for a recovery-code request the OUTER per-IP sign-in
+// limiter refused (over its cap, or failing closed). That request never reaches the DO, so the DO's own abuse
+// signal cannot fire for it. The alert is bounded to one per window across every source. When the bound itself
+// cannot be read (the scheduler DO is unreachable, or answers without a boolean verdict), the alert is bounded
+// by a per-isolate in-memory latch instead, at most one per window per isolate. The alert is then attempted
+// through the normal notify path: it is delivered when the scheduler can still resolve notification channels,
+// and counted as an emission failure when it cannot. Never throws.
+const RECOVERY_OUTAGE_ALERT_WINDOW_MS = 60_000;
+let recoveryOutageAlertLastAt = Number.NEGATIVE_INFINITY;
+
+// admitOutageAlert is the per-isolate latch: true for the first call in each window. Both unreadable-bound
+// branches (a throw and an answer with no verdict) go through it, and each counts one emission failure per
+// ADMITTED alert only, so a flood of refused requests does not inflate the counter.
+function admitOutageAlert(): boolean {
+  const t = Date.now();
+  if (t - recoveryOutageAlertLastAt < RECOVERY_OUTAGE_ALERT_WINDOW_MS) return false;
+  recoveryOutageAlertLastAt = t;
+  return true;
+}
+
+export async function routeRecoveryOuterLimitAlert(env: Env, scheduler: DurableObjectStub): Promise<void> {
+  let allowed = false;
+  let boundReadable = true;
+  // counterWrite: the latch admitted an alert the bound could not vouch for, so one emission failure is counted. The
+  // write starts at once and is awaited AFTER the alert, so the fallback email never waits on it.
+  let counterWrite: Promise<void> | null = null;
+  try {
+    const verdict = await boundedCall(async (signal) => {
+      const resp = await scheduler.fetch(doURL("/rate-check"), {
+        method: "POST",
+        body: JSON.stringify({ key: RECOVERY_OUTER_ALERT_KEY, max: 1 }),
+        headers: { "content-type": "application/json" },
+        signal,
+      });
+      return (await resp.json()) as { allowed?: unknown };
+    });
+    if (typeof verdict.allowed === "boolean") allowed = verdict.allowed;
+    else boundReadable = false;
+  } catch (e) {
+    log("error", `recovery-code outer-limit alert bound unreadable, using the in-memory latch (non-critical): ${(e as Error).message}`);
+    boundReadable = false;
+    if (admitOutageAlert()) {
+      allowed = true;
+      counterWrite = noteEmissionFailure(scheduler, "recovery-code-abuse", "resolve");
+    }
+  }
+  if (!boundReadable && !allowed && admitOutageAlert()) {
+    allowed = true;
+    counterWrite = noteEmissionFailure(scheduler, "recovery-code-abuse", "resolve");
+  }
+  if (allowed) await routeRecoveryAlert(env, scheduler, "recovery-code-abuse", null);
+  if (counterWrite !== null) await counterWrite;
 }
 
 

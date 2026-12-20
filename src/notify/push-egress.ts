@@ -6,7 +6,10 @@
 
 import { noteSiteFault } from "../admin/site-faults.ts";
 import { doURL } from "../do-url.ts";
-import { screenEgressAllowlist } from "./types.ts";
+import { isPlainSyslogHost } from "./syslog-host.ts";
+import { canonicaliseBareHost, screenEgressAllowlist } from "./types.ts";
+
+export { isPlainSyslogHost };
 
 // SchedulerFetcher is the one method of the scheduler stub this module uses.
 export interface SchedulerFetcher {
@@ -53,9 +56,10 @@ function hostOfUrl(url: string): string | null {
 }
 
 // pushTargetAllowed reports whether a push target (an https URL, or a bare syslog host) may be reached under
-// the allowlist. An unparseable URL is refused.
+// the allowlist. An unparseable URL is refused. A syslog host is matched on its parsed hostname, the form
+// the sender screens and dials, and a string that is not a plain hostname or IP literal is refused outright.
 export function pushTargetAllowed(target: string, kind: "url" | "host", allowlist: readonly string[] | undefined): boolean {
-  const host = kind === "url" ? hostOfUrl(target) : target;
+  const host = kind === "url" ? hostOfUrl(target) : isPlainSyslogHost(target) ? canonicaliseBareHost(target) : null;
   if (host === null) return false;
   return screenEgressAllowlist(host, allowlist);
 }

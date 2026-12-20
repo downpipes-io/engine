@@ -12,7 +12,7 @@ const MEDIA_CONFLICT_DIGESTS_MAX = 8;
 import { type D1FaultEvidence, d1FaultEvidence, drainMetadataShed, sanitiseMetadataShed } from "../dest/restore-fault.ts";
 import { putOptionsFromRecord, ReadbackNotSupportedError } from "../dest/restore-sink.ts";
 import { log } from "../log.ts";
-import { destAccessReason } from "../restore-reasons.ts";
+import { destAccessReason, RecordFailureTally } from "../restore-reasons.ts";
 import { cfRequireId, cfWriteIds } from "../sources/cf-config-core.ts";
 import { cfSkipCounts } from "../sources/cf-config-fault.ts";
 import type { CfApi } from "../sources/cf-config-surfaces.ts";
@@ -121,21 +121,21 @@ async function applyDataRecords(run: Run, window: Array<{ rec: ShardRecord; reso
   // record is even decoded, with the same reason a real write fault on it would carry.
   const d1FaultedGroups = new Set<string>();
   // Phase 1: verify every in-scope record's plaintext hash, bytes discarded (one record at a
-  // time). A failure here means the archive is not trustworthy, so stop with nothing written. A
-  // large R2 record is verified through the constant-memory streaming discard (per-chunk GCM auth +
-  // per-segment terminate-exactly + final whole-record SHA-384), so even a multi-GB value is fully
-  // verified WITHOUT being held whole; everything else takes the buffered restoreRecord.
+  // time). A failure here means the archive is not trustworthy, so stop with nothing written, except that an ABSENT segment does not end the pass: nothing is written yet, so it reads on and a later ALTERED record is still found (RecordFailureTally, restore-reasons.ts). A
+  // large R2 record is verified through the constant-memory streaming discard (per-chunk GCM auth + per-segment terminate-exactly + final whole-record SHA-384),
+  // so even a multi-GB value is fully verified WITHOUT being held whole; everything else takes the buffered restoreRecord. When every failure was an absent segment the pass throws DanglingOnlyRestoreError (REASON_SEGMENT_MISSING).
   let recordsVerified = 0;
+  const tally = new RecordFailureTally();
   for (const { rec } of window) {
     try {
-      if (shouldStream(rec, bufferedMaxBytes)) await verifyRecordStreamingDiscard(run, rec);
-      else await run.restoreRecord(rec);
+      await (shouldStream(rec, bufferedMaxBytes) ? verifyRecordStreamingDiscard(run, rec) : run.restoreRecord(rec));
       recordsVerified++;
     } catch (e) {
       log("error", `restore ${runId} record ${rec.name} [err:${errId(e)} integrity-check-failed]`);
-      return { recordsVerified, recordsRestored: 0, bytesRestored: 0, aborted: true };
+      if (tally.noteFailure(e)) return { recordsVerified, recordsRestored: 0, bytesRestored: 0, aborted: true };
     }
   }
+  tally.throwVerdict();
 
   // Phase 2: every record verified, so write them back. INTEGRITY MODEL: "never write an
   // unverified byte" holds on both paths.
@@ -382,7 +382,7 @@ export async function runApply(env: Env, body: RestoreRequest, run: Run, state: 
   // single maxRecords budget in apply order. Every one of the three costs subrequests, so the ceiling and
   // the window must bound the COMBINED set: a restore with few data records but many media/cf-config
   // records is still capped, sliced and resumable, never half-completing past the platform cap.
-  const { dataWindow: window, configWindow, mediaWindow, total: inAccountTotal, outOfWindow, d1OutOfWindow } = inAccountWindow(plan, configPlan, mediaPlan, body.maxRecords, d1GroupOfDataRecord);
+  const { dataWindow: window, configWindow, mediaWindow, total: inAccountTotal, outOfWindow, d1OutOfWindow, largestD1, d1Databases } = inAccountWindow(plan, configPlan, mediaPlan, body.maxRecords, d1GroupOfDataRecord);
   // Refuse an oversized in-account apply BEFORE any write. The engine restore is single-invocation
   // with no slicing/resume, so a combined window over the ceiling would trip the Worker subrequest/CPU cap
   // mid-apply and half-overwrite live resources with no clean resume; steer bulk recovery to the offline
@@ -391,7 +391,7 @@ export async function runApply(env: Env, body: RestoreRequest, run: Run, state: 
   // caller wanting a bounded in-account apply passes an explicit maxRecords <= the ceiling (the escape hatch).
   const ceiling = inAccountCeiling(body);
   if (window.length + configWindow.length + mediaWindow.length > ceiling) {
-    return { ok: false, runId, mode: "applied", recordsVerified: 0, recordsRestored: 0, bytesRestored: 0, isLatest, failures: [], reason: inAccountTooLargeReason(inAccountTotal, ceiling) };
+    return { ok: false, runId, mode: "applied", recordsVerified: 0, recordsRestored: 0, bytesRestored: 0, isLatest, failures: [], reason: inAccountTooLargeReason(inAccountTotal, ceiling, { d1Tables: body.d1Tables !== undefined, largestD1, d1Databases }) };
   }
 
   // CROSS-ACCOUNT GUARD (the confused-deputy guard, symmetric to the reserved-binding refusal
@@ -628,7 +628,7 @@ export async function runApply(env: Env, body: RestoreRequest, run: Run, state: 
   // reason steers an unrestored D1 OFFLINE (it is not resumable and was never partially applied), never the
   // impossible "re-run with a higher maxRecords" advice for it (windowSkippedReason branches on d1OutOfWindow).
   const windowSkipped: RestoreSkipped[] = outOfWindow > 0
-    ? [{ name: "(window)", reason: windowSkippedReason(outOfWindow, d1OutOfWindow) }]
+    ? [{ name: "(window)", reason: windowSkippedReason(outOfWindow, d1OutOfWindow, inAccountTotal, ceiling) }]
     : [];
   const result: RestoreResult = { ok: failures.length === 0, runId, mode: "applied", recordsVerified, recordsRestored, bytesRestored, isLatest, failures, outOfWindow, windowed: outOfWindow > 0, complete: failures.length === 0 && outOfWindow === 0 };
   const skippedAll = [...outOfBand, ...windowSkipped];

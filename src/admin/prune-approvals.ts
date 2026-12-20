@@ -18,13 +18,13 @@
 // for a restore that needs approval ("This apply needs a second authorised identity to approve this exact
 // plan first; the approver must differ from you"). Preview (previewOnly:true) deletes nothing and needs none.
 //
-// Node 25 strip-types compatible: no enums, no parameter properties, explicit declarations only.
-// TypeScript 6 + exactOptionalPropertyTypes: every optional key is included only when it carries a value.
+// Node 25 strip-types compatible: no enums, no parameter properties, explicit declarations only. TypeScript 6 + exactOptionalPropertyTypes: every optional key is included only when it carries a value.
 
 import { hexEncode } from "../crypto/bytes.ts";
 import { sha384 } from "../crypto/primitives.ts";
 import { canonicalJSON } from "../format/canonjson.ts";
 import { APPROVAL_MIN_DWELL_MS, approvalDwellRefusal } from "./approvals.ts";
+import { canonicalSubject, sameEmail, sameSubject } from "./dual-control-identity.ts";
 
 // PruneApprovalStatus mirrors ApprovalStatus (approvals.ts) exactly; see its comment for the full
 // rationale of each state. requested -> approved (maker != checker) -> applying (the atomic reserve,
@@ -145,7 +145,7 @@ export function isUsablePruneApproval(record: PruneApproval | null, now: number)
   if (record === null) return false;
   if (effectivePruneStatus(record, now) !== "approved") return false;
   if (!record.approverSubject) return false;
-  if (record.approverSubject === record.requesterSubject) return false;
+  if (sameSubject(record.approverSubject, record.requesterSubject)) return false;
   return true;
 }
 
@@ -161,10 +161,10 @@ export type PruneGovernanceDecision = { ok: true } | { ok: false; reason: string
 // request-as-A / approve-as-B self-approval by that human. ASVS V2.4.2 (approval-dwell): once every other
 // refusal has cleared, the approve must also arrive at least APPROVAL_MIN_DWELL_MS after requestedAt.
 export function canApprovePrune(record: PruneApproval, approverEmail: string | null, approverSubject: string | null, now: number): PruneGovernanceDecision {
-  if (approverSubject !== null && approverSubject === record.requesterSubject) {
+  if (approverSubject !== null && sameSubject(approverSubject, record.requesterSubject)) {
     return { ok: false, reason: "cannot approve your own request" };
   }
-  if (approverEmail !== null && approverEmail === record.requestedBy) {
+  if (approverEmail !== null && sameEmail(approverEmail, record.requestedBy)) {
     return { ok: false, reason: "cannot approve your own request" };
   }
   const status = effectivePruneStatus(record, now);
@@ -200,5 +200,8 @@ export function viewPruneStatus(record: PruneApproval, now: number): PruneApprov
 // their own requests (keyed on the stable subject, never the email).
 export function canRequesterSeePrune(record: PruneApproval, callerSubject: string | null, callerIsApprover: boolean): boolean {
   if (callerIsApprover) return true;
-  return callerSubject !== null && record.requesterSubject === callerSubject;
+  // Both sides in the one comparison form. An empty or damaged side never names a requester, so two damaged
+  // sides do not match.
+  const requester = canonicalSubject(record.requesterSubject);
+  return callerSubject !== null && requester !== "" && requester === canonicalSubject(callerSubject);
 }

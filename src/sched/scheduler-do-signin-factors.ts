@@ -7,8 +7,11 @@
 // it supersedes was landed hours earlier: reshaping that route to grow a recovery arm would have been a
 // second design against one store at a time, which is the mistake this exists to stop repeating.
 
+import { hexEncode } from "../crypto/bytes.ts";
+import { sha384 } from "../crypto/primitives.ts";
+import { canonicalJSON } from "../format/canonjson.ts";
 import { isScimOffboardCaller } from "../admin/identity.ts";
-import type { AuthMethod, PendingRoleEntry, RoleEntry } from "../admin/identity.ts";
+import type { AuthMethod, PendingRoleEntry, Role, RoleEntry } from "../admin/identity.ts";
 import { checkOwnerRemoval, OwnerFloorRefusal } from "../admin/owner-floor.ts";
 import type { PasskeyCred, PasskeyInvite } from "../admin/passkey.ts";
 import { isRecoveryRecordShaped, isRecoverySigningKeyUsable, type RecoveryRecord, recoveryKeyProof, remainingCount } from "../admin/recovery.ts";
@@ -26,6 +29,56 @@ function callerEmailOf(caller: Caller): string | null {
   if (typeof raw !== "string") return null;
   const v = raw.trim().toLowerCase();
   return v.length > 0 ? v : null;
+}
+
+// signInFactorFingerprint is a digest of WHICH sign-in factors one address holds right now: its credential
+// ids, whether a recovery record exists and when it was generated, and a digest of each pending invite
+// token. The queued revoke stores it at propose time and compares it at approve time, so a factor that was
+// added or removed in between makes the request stale (superseded) instead of removing something the
+// approver never saw. Nothing secret leaves it: invite tokens are digested, and a consumed recovery code
+// does not change it. It is a function over the storage, not a method, so the shared DO surface needs no
+// declaration for it.
+export async function signInFactorFingerprint(storage: DurableObjectStorage, emailParam: unknown): Promise<string> {
+  const norm = (e: unknown): string => (typeof e === "string" ? e.trim().toLowerCase() : "");
+  const email = norm(emailParam);
+  const [credMap, recMap, inviteMap] = await Promise.all([
+    storage.list<PasskeyCred>({ prefix: PASSKEY_CRED_PREFIX }),
+    storage.list<unknown>({ prefix: RECOVERY_PREFIX }),
+    storage.list<PasskeyInvite>({ prefix: PASSKEY_INVITE_PREFIX }),
+  ]);
+  const credentialIds = [...credMap.values()].filter((c) => norm(c.email) === email).map((c) => String(c.credentialId)).sort();
+  let recovery: string | null = null;
+  for (const [key, raw] of recMap.entries()) {
+    if (key.slice(RECOVERY_PREFIX.length).trim().toLowerCase() !== email) continue;
+    recovery = isRecoveryRecordShaped(raw) && typeof (raw as RecoveryRecord).generatedAt === "string" ? (raw as RecoveryRecord).generatedAt : "present";
+  }
+  const invites: string[] = [];
+  for (const [key, inv] of inviteMap.entries()) {
+    if (norm(inv?.email) === email) invites.push(hexEncode(await sha384(new TextEncoder().encode(key))));
+  }
+  invites.sort();
+  return `sha384:${hexEncode(await sha384(canonicalJSON({ credentialIds, recovery, invites })))}`;
+}
+
+// passkeyTargetOwner says whether the stored passkey named by `credentialId` belongs to a member who holds the
+// Owner role now, and how many Owners the account has. The delete of another member's passkey asks it twice:
+// when the request is made (a sole Owner's passkey cannot wait for a second Owner's approval) and when it is
+// approved (an Owner's passkey needs an Owner approver, so an access-admin cannot be the checker).
+export async function passkeyTargetOwner(
+  host: {
+    getPasskeyCred(id: string): Promise<PasskeyCred | undefined>;
+    listRoleEntries(): Promise<RoleEntry[]>;
+    listPendingEntries(): Promise<PendingRoleEntry[]>;
+    effectiveRole(entry: RoleEntry | PendingRoleEntry | undefined, now: number): Role;
+    countOwners(entries: RoleEntry[], pending: PendingRoleEntry[], now: number): number;
+  },
+  credentialId: unknown,
+): Promise<{ targetIsOwner: boolean; owners: number }> {
+  const cred = typeof credentialId === "string" && credentialId !== "" ? await host.getPasskeyCred(credentialId) : undefined;
+  const [entries, pending] = await Promise.all([host.listRoleEntries(), host.listPendingEntries()]);
+  const now = Date.now();
+  const target = cred === undefined ? undefined : (entries.find((e) => e.email === cred.email) ?? pending.find((p) => p.email === cred.email));
+  return { targetIsOwner: host.effectiveRole(target, now) === "owner", owners: host.countOwners(entries, pending, now) };
 }
 
 export function SignInFactorsMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
@@ -343,6 +396,17 @@ export function SignInFactorsMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       // caller is unaffected: the floor below still governs them, and this branch cannot widen anything,
       // because declining to delete is not a permission.
       if (targetIsOwner && isScimOffboardCaller(caller)) {
+        // Every SCIM revoke leaves an audit row naming the SCIM caller, including this one: a declined Owner
+        // revoke that wrote nothing would be indistinguishable from one never issued.
+        await this.appendAudit({
+          actorSubject: caller ? caller.subject : null,
+          actorEmail: caller?.email ? caller.email : null,
+          actorMethod: caller ? caller.method : "access",
+          sourceIp: caller?.sourceIp ?? null,
+          action: "signin-factor-revoke",
+          outcome: "denied",
+          target: { kind: "role", email, role: targetRole },
+        });
         return {
           email,
           revoked: { passkeyCredentials: 0, recovery: false, invitesLive: 0, invitesExpired: 0 },
@@ -463,6 +527,18 @@ export function SignInFactorsMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
           // The role the target HELD at the revocation, not a transition: this action does not change anybody's
           // role, and recording "viewer" here (as an offboarding role-change legitimately does) would assert a
           // demotion that did not happen.
+          target: { kind: "role", email, role: targetRole },
+        });
+      }
+      if (!closedAWayIn && isScimOffboardCaller(caller)) {
+        // A SCIM revoke that found nothing live still writes its row (see the Owner decline above).
+        await this.appendAudit({
+          actorSubject: caller ? caller.subject : null,
+          actorEmail: caller?.email ? caller.email : null,
+          actorMethod: caller ? caller.method : "access",
+          sourceIp: caller?.sourceIp ?? null,
+          action: "signin-factor-revoke",
+          outcome: "success",
           target: { kind: "role", email, role: targetRole },
         });
       }

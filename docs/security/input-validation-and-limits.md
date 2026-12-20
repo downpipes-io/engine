@@ -287,12 +287,12 @@ token, SCIM and beacon secrets, the destination credentials and their wrap key, 
 recipient key slot, the update and licence channel values, the run-seal and scale knobs, the email
 and bootstrap addresses, and the discovery token and account id.
 
-The restore path applies the same guard: `guardTarget` at `src/admin/restore-sinks.ts:343-347`
-throws `RESERVED_REASON` = `"target binding is reserved"` at `src/admin/restore-sinks.ts:328` for
+The restore path applies the same guard: `guardTarget` at `src/admin/restore-sinks.ts:405-409`
+throws `RESERVED_REASON` = `"target binding is reserved"` at `src/admin/restore-sinks.ts:390` for
 any resolved write binding in the set, and for any value that is not a string, and the whole
 restore is refused before any write. A string that is not a binding name (`BINDING_NAME` at
 `src/admin/attach-plan.ts:48`) reads as not present. `boundStore` at
-`src/admin/restore-sinks.ts:351-353` reads a binding only as an own property of the environment, so
+`src/admin/restore-sinks.ts:413-415` reads a binding only as an own property of the environment, so
 a name such as `constructor` is not present either.
 
 Before any planning, `restoreTargetFault` at `src/admin/approvals.ts:332` refuses a `target` that
@@ -426,7 +426,7 @@ refusal sentence is `LAST_OWNER_REFUSAL` = `"would remove the last Owner"` at
 `DUAL_CONTROL_FLOOR_REFUSAL` at `src/admin/owner-floor.ts:48`. Owners are counted over explicit
 per-email grants only; group mappings never count. While two or more Owners exist, a demotion or
 delete of an Owner that passes the floor is queued for a second Owner's approval
-(`autoGateOwnerRemoval` at `src/sched/scheduler-do-change-control.ts:298`).
+(`autoGateOwnerRemoval` at `src/sched/scheduler-do-change-control.ts:306`).
 
 ### 2.4 Custom role names
 
@@ -621,14 +621,20 @@ prune approval the same two windows (`PRUNE_APPROVAL_TTL_MS` at
 ## 8. Restore `maxRecords`, `SAMPLE_CAP` and the in-account ceiling
 
 - `maxRecords` is an optional caller-supplied cap. It is honoured when it is a number of at least 1
-  (`body.maxRecords >= 1` at `src/admin/restore.ts:226`).
+  (`body.maxRecords >= 1` at `src/admin/restore.ts:287`).
 - When it is absent or invalid, a dry-run returns at most `SAMPLE_CAP` = `50` at
   `src/admin/restore-sinks.ts:142` preview rows in `sample`, while still verifying every in-scope
   record. `SAMPLE_CAP` is a DO-side constant and cannot be set by a caller.
 - An in-account restore covers at most `MAX_IN_ACCOUNT_RESTORE_RECORDS` = `200` at
   `src/admin/restore-sinks.ts:157` records. A larger window is refused before any write with
-  `inAccountTooLargeReason` at `src/admin/restore-sinks.ts:209-211`, which steers the operator to
-  the offline reader or to a bounded `maxRecords`.
+  `inAccountTooLargeReason` at `src/admin/restore-sinks.ts:224-253`, which names the true count and
+  the ceiling and steers the operator to the offline downpipe CLI. For a scope with no D1 database
+  over the ceiling it also offers a split with include prefixes into requests of at most the
+  ceiling. A D1 table selection (`d1Tables`) or a D1 database with more records than the ceiling
+  gets no split: a D1 database is restored whole or not at all in the account, so the refusal
+  sends it offline. The refusal names every D1 database over the ceiling with its record count in
+  scope. A database that is over the ceiling of a `skip` request but within 200 records is told to
+  go in a request that does not keep live keys.
 - A request with `onExisting: "skip"` covers at most `MAX_IN_ACCOUNT_SKIP_RESTORE_RECORDS` = `160` at
   `src/admin/restore-sinks.ts:163` records. Its apply checks each KV or R2 name before the write, which
   is one more call per record. `inAccountCeiling` at `src/admin/restore-sinks.ts:167-169` picks the
@@ -806,9 +812,12 @@ token is retired, because the grant could lapse with no identity left to act
 
 `canApprove` at `src/admin/approvals.ts:590-600` refuses a self-approval on the subject axis
 (`cannot approve your own request` at `src/admin/approvals.ts:592`) and again on the display-email
-axis (`approverEmail === record.requestedBy` at `src/admin/approvals.ts:596`).
+axis (`sameEmail(approverEmail, record.requestedBy)` at `src/admin/approvals.ts:596`). Subjects
+compare with outer whitespace trimmed, and emails compare trimmed, lowercased and in Unicode NFC
+(`canonicalSubject` at `src/admin/dual-control-identity.ts:14` and `canonicalCompareEmail` at
+`src/admin/dual-control-identity.ts:26`), on every dual-control approval path.
 `isUsableApproval` at `src/admin/approvals.ts:479-485` re-checks at apply time
-(`record.approverSubject === record.requesterSubject` at `src/admin/approvals.ts:483`). Both run
+(`sameSubject(record.approverSubject, record.requesterSubject)` at `src/admin/approvals.ts:483`). Both run
 inside the DO's storage read-modify-write, so the decision is atomic with the write.
 
 ---
@@ -1017,7 +1026,7 @@ of the bucket that refused and the window in seconds (`RATE_LIMIT_WINDOW_SECONDS
 Two surfaces answer differently rather than through this builder. The break-glass 429
 (`adminTokenThrottledResponse` at `src/admin/router-core.ts:344`) advertises the full window rather
 than the time remaining. The recovery-code sign-in answers a generic 401 `unauthorised` with no
-`Retry-After` at all (`unauthorised` at `src/admin/router-auth-flow.ts:82`), because a back-off
+`Retry-After` at all (`unauthorised` at `src/admin/router-auth-flow.ts:88`), because a back-off
 signal on the per-email-and-source bucket would tell an unauthenticated caller that recovery is being
 attempted on that address. `retryAfterMs` in the DO verdict is the time remaining in the current
 window (`retryAfterMs` at `src/sched/scheduler-do.ts:830`); a refused request does not increment
@@ -1232,8 +1241,8 @@ to the single scheduler Durable Object. Each one reads the body through
 chunked body with no `Content-Length` is refused as soon as it passes the cap.
 
 - `PRE_AUTH_MAX_BODY_BYTES` = `64 * 1024` at `src/admin/inbound-body.ts:16` bounds the
-  recovery-code sign-in (`readBoundedRequestText` at `src/admin/router-auth-flow.ts:55`) and the
-  passkey ceremonies (`readBoundedRequestText` at `src/admin/router-auth-flow.ts:554`). An
+  recovery-code sign-in (`readBoundedRequestText` at `src/admin/router-auth-flow.ts:61`) and the
+  passkey ceremonies (`readBoundedRequestText` at `src/admin/router-auth-flow.ts:560`). An
   over-cap body gets 413 and never reaches the Durable Object.
 - `SAML_ACS_MAX_BODY_BYTES` = `512 * 1024` at `src/admin/inbound-body.ts:22` bounds the SAML
   ACS form POST (`readBoundedRequestText` at `src/admin/router-idp-web.ts:234`). An over-cap

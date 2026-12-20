@@ -78,7 +78,7 @@ export type AuthVerdict =
 // because it cannot be attributed) and carries no groups. identityProvider is set only when the
 // verified Access token actually carried an idp hint; it is honestly absent otherwise.
 export interface Caller {
-  method: AuthMethod;
+  method: AuthMethod; viaCookie?: true; // viaCookie: a method "token" caller that arrived as an exchanged session cookie, not the bare bearer
   email: string | null;
   // subject is the STABLE, immutable principal authorisation keys on (ASVS V10.3.3 / V10.5.2): an
   // Access caller's iss+"|"+sub, a passkey caller's passkeySubject(email), or a native-IdP caller's

@@ -14,9 +14,10 @@
 // Move-only: no auth, route, status code, response body or dispatch order changed.
 
 import { AUTH_SIGNAL_NAME_SET } from "../admin/auth-signals.ts";
-import { CALLER_HEADER, decodeCaller, passkeySubject, type AuthMethod } from "../admin/identity.ts";
+import { CALLER_HEADER, decodeCaller, isScimOffboardCaller, passkeySubject, type AuthMethod } from "../admin/identity.ts";
 import { recordContractFault } from "./sched-fault-ledger.ts";
 import type { SchedulerDOCtor } from "./scheduler-do-base.ts";
+import { passkeyTargetOwner } from "./scheduler-do-signin-factors.ts";
 
 export function RoutingIdentityMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
   return class extends Base {
@@ -102,12 +103,44 @@ export function RoutingIdentityMixin<TBase extends SchedulerDOCtor>(Base: TBase)
       // THE OFFBOARDING WRITE, the union read's twin over the same three stores. It exists because two of them
       // (`recovery:` and `passkeyInvite:`) had NO delete anywhere in the engine, so the ordered offboarding the
       // product documents could not be carried out at all. roles.write with no self arm, sole-Owner and
-      // dual-control guarded, and it bumps the session epoch ONLY when a way in was really closed. See
-      // revokeSignInFactors for why this is not folded into deleteRole.
-      case "POST /signin-factors/revoke":
-        return this.json(await this.revokeSignInFactors((await req.json()) as { email?: unknown }, decodeCaller(req.headers.get(CALLER_HEADER))));
-      case "POST /passkey/credentials/delete":
-        return this.json(await this.revokePasskeyCredential((await req.json()) as { credentialId?: string }, decodeCaller(req.headers.get(CALLER_HEADER))));
+      // two-Owner floor guarded, and it bumps the session epoch ONLY when a way in was really closed. With
+      // Require Approver on it goes through the change-control gate, so it is queued for a second approver (202)
+      // and nothing is removed until one approves. See revokeSignInFactors for why this is not folded into
+      // deleteRole.
+      case "POST /signin-factors/revoke": {
+        const rvCaller = decodeCaller(req.headers.get(CALLER_HEADER));
+        const rvParams = (await req.json()) as { email?: unknown };
+        // The SCIM facade's own internal caller applies straight through revokeSignInFactors, exactly as it does
+        // for /roles/delete: it can only ever take access away, and a queued revoke would be a pending change
+        // nobody could approve for an unattended caller. Every other caller goes through the gate: with Require
+        // Approver off it applies inline, byte-identical to before.
+        if (isScimOffboardCaller(rvCaller)) return this.json(await this.revokeSignInFactors(rvParams, rvCaller));
+        return this.gatedConfigMutation("signin-factors-revoke", rvParams, rvCaller);
+      }
+      case "POST /passkey/credentials/delete": {
+        const pkCaller = decodeCaller(req.headers.get(CALLER_HEADER));
+        const pkParams = (await req.json()) as { credentialId?: string };
+        // A member removing THEIR OWN passkey is the lost-device path and is never queued. "Own" is the test
+        // revokePasskeyCredential applies: the stored credential's address equals the caller's address, both
+        // normalised. A caller with no address (the bare token, or no caller) is never the owner, so it is not
+        // exempt. An absent credential is an idempotent no-op in the method and stays direct.
+        // With Require Approver on, removing ANOTHER member's passkey waits for a second approver, like the
+        // sign-in factor revoke; with it off the call is exactly the direct one, so nothing else changes.
+        if (typeof pkParams?.credentialId === "string" && pkParams.credentialId !== "" && (await this.getRequireConfigApproval())) {
+          const cred = await this.getPasskeyCred(pkParams.credentialId);
+          const callerEmail = pkCaller ? this.normaliseEmail(pkCaller.email) : null;
+          if (cred !== undefined && !(callerEmail !== null && cred.email === callerEmail)) {
+            // An Owner's passkey needs an Owner approver, and the sole Owner has no second Owner to approve, so the
+            // request is refused here and names the one route that can still act. The bare token keeps its own refusal.
+            const tgt = await passkeyTargetOwner(this, pkParams.credentialId);
+            if (tgt.targetIsOwner && tgt.owners < 2 && pkCaller?.method !== "token") {
+              throw new Error("cannot queue the delete of the only Owner's passkey: a second Owner would have to approve it. The ADMIN_TOKEN break-glass can switch Require Approver off, delete the passkey, and switch it on again");
+            }
+            return this.gatedConfigMutation("passkey-credential-delete", { credentialId: pkParams.credentialId }, pkCaller);
+          }
+        }
+        return this.json(await this.revokePasskeyCredential(pkParams, pkCaller));
+      }
       // SESSION termination (ASVS V7.4.5 / V7.5.2). terminate-others bumps the CALLER's own epoch and
       // returns a fresh token (kills other sessions, keeps this one); terminate-user is the admin
       // per-member kill (roles.write, owner-guarded); terminate-all rotates the session signing key so

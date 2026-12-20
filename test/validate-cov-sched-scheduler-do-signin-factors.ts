@@ -18,7 +18,7 @@
 // Run: node test/validate-cov-sched-scheduler-do-signin-factors.ts
 
 import { buildContext } from "./validate-owner-action-dualcontrol-harness.ts";
-import { ROLE_SUBJECT_PREFIX, SCIM_OFFBOARD_EMAIL, SCIM_OFFBOARD_SUBJECT } from "../src/admin/identity.ts";
+import { isScimOffboardCaller, ROLE_SUBJECT_PREFIX, SCIM_OFFBOARD_EMAIL, SCIM_OFFBOARD_SUBJECT } from "../src/admin/identity.ts";
 import { PASSKEY_CRED_PREFIX, PASSKEY_INVITE_PREFIX, RECOVERY_PREFIX, SESSION_EPOCH_PREFIX } from "../src/sched/scheduler-do-base.ts";
 import type { SignInFactorRow } from "../src/admin/signin-factors.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -91,6 +91,10 @@ async function main(): Promise<void> {
     ok("SCIM caller + Owner target: the credential still exists", (await store.rawGet(`${PASSKEY_CRED_PREFIX}cred-scim-skip`)) !== undefined);
     ok("SCIM caller + Owner target: the live invite still exists", (await store.rawGet(`${PASSKEY_INVITE_PREFIX}tok-scim-skip`)) !== undefined);
 
+    // B-688: the declined Owner revoke is itself audited, naming the SCIM caller.
+    const declinedRows = (await readLog()).events.filter((e) => e.action === "signin-factor-revoke" && e.actorEmail === SCIM_OFFBOARD_EMAIL);
+    ok("B-688: a SCIM revoke of an Owner target writes an audit row naming the SCIM caller (outcome denied)", declinedRows.length === 1 && declinedRows[0]!.outcome === "denied");
+
     // NEGATIVE CONTROL, which is what stops this from being a rule that fires for everyone. A HUMAN owner
     // caller against the same target must NOT be declined: it goes to the ordinary Owner floor instead.
     let humanDeclined = false;
@@ -110,8 +114,72 @@ async function main(): Promise<void> {
     await store.delete(`${PASSKEY_INVITE_PREFIX}tok-scim-skip`);
   };
 
+  // B-688: the SCIM offboard caller keeps revoking a NON-Owner member's sign-in factors with no approver, even
+  // under Require Approver, and every such revoke is audited naming the SCIM caller. The exception is for
+  // non-Owner targets only, and no other caller holds it.
+  const scimNonOwnerProof = async (): Promise<void> => {
+    const LEAVER = "leaver-scim-b688@acme.example";
+    const EMPTY = "empty-scim-b688@acme.example";
+    // The same shape admin/scim.ts mints (role owner), so the route's caller header decodes.
+    const scimCaller = { method: "token" as const, email: SCIM_OFFBOARD_EMAIL, subject: SCIM_OFFBOARD_SUBJECT, role: "owner" as const, groups: [] };
+    const scimRows = async (): Promise<Array<{ outcome: string; email: string | undefined }>> =>
+      (await readLog()).events.filter((e) => e.action === "signin-factor-revoke" && e.actorEmail === SCIM_OFFBOARD_EMAIL).map((e) => ({ outcome: e.outcome, email: (e.target as { email?: string } | undefined)?.email }));
+
+    store.rawPut(`${ROLE_SUBJECT_PREFIX}sub-${LEAVER}`, { email: LEAVER, role: "viewer", subject: `sub-${LEAVER}`, grantedAt: new Date().toISOString() });
+    seedCred(LEAVER, "cred-scim-b688");
+    // Arming Require Approver needs a distinct second Owner (the deadlock guard), who is also the checker that
+    // setGate uses to disarm again at the end.
+    store.rawPut(`${ROLE_SUBJECT_PREFIX}${ctx.subjectOf(ctx.OWNER2)}`, { email: ctx.OWNER2, role: "owner", subject: ctx.subjectOf(ctx.OWNER2), grantedAt: new Date().toISOString() });
+    const gate = await ctx.setGate(OWNER, true);
+    ok("B-688: Require Approver is armed for the proof", gate.status === 200 || gate.status === 202);
+
+    // The gate sits on the route (POST /signin-factors/revoke), so the proof drives the route, not the method.
+    // A human (non-SCIM) revoke of the same non-Owner goes first: with Require Approver on it must NOT apply. It
+    // becomes a pending change that needs a second approver, and the credential is still there afterwards.
+    const humanRes = await call(OWNER, "POST", "/admin/signin-factors/revoke", { email: LEAVER });
+    const humanBody = (await humanRes.json()) as { queued?: boolean; status?: string; id?: string };
+    ok("B-688: a human revoke of a non-Owner under Require Approver is queued (202), not applied", humanRes.status === 202 && humanBody.queued === true && humanBody.status === "pending");
+    ok("B-688: the human revoke removed nothing: the credential is still there", store.rawGet(`${PASSKEY_CRED_PREFIX}cred-scim-b688`) !== undefined);
+    ok("B-688: the human revoke wrote no revoke audit row yet (it waits for a second approver)", (await readLog()).events.filter((e) => e.action === "signin-factor-revoke" && (e.target as { email?: string } | undefined)?.email === LEAVER).length === 0);
+
+    // The SCIM caller, same target, same gate state: applied at once, no approver.
+    const scimRes = await ctx.doFetch("/signin-factors/revoke", scimCaller, { email: LEAVER });
+    const out = (await scimRes.json()) as RevokeBody & { declined?: string };
+    ok("B-688: a SCIM revoke of a non-Owner applies with no approver under Require Approver", scimRes.status === 200 && out.declined === undefined && out.revoked.passkeyCredentials === 1 && out.sessionsTerminated === true);
+    ok("B-688: the non-Owner's credential is actually gone", store.rawGet(`${PASSKEY_CRED_PREFIX}cred-scim-b688`) === undefined);
+    ok("B-688: that revoke wrote an audit row naming the SCIM caller", (await scimRows()).some((r) => r.email === LEAVER && r.outcome === "success"));
+
+    const none = await sched.dobj.revokeSignInFactors({ email: EMPTY }, scimCaller);
+    ok("B-688: a SCIM revoke that finds nothing live closes nothing", none.sessionsTerminated === false);
+    ok("B-688: and still writes an audit row naming the SCIM caller", (await scimRows()).some((r) => r.email === EMPTY && r.outcome === "success"));
+
+    // NO EXCEPTION FOR ANYONE ELSE. The predicate matches only the exact SCIM triple, and a human caller against
+    // an Owner target is refused rather than declined or applied.
+    ok("B-688: a near-miss caller (access method, SCIM identity) is not the SCIM caller", isScimOffboardCaller({ method: "access", email: SCIM_OFFBOARD_EMAIL, subject: SCIM_OFFBOARD_SUBJECT }) === false);
+    ok("B-688: the bare token break-glass is not the SCIM caller", isScimOffboardCaller({ method: "token", email: null, subject: null }) === false);
+    const HUMAN_TARGET = "owner-human-b688@acme.example";
+    store.rawPut(`${ROLE_SUBJECT_PREFIX}sub-${HUMAN_TARGET}`, { email: HUMAN_TARGET, role: "owner", subject: `sub-${HUMAN_TARGET}`, grantedAt: new Date().toISOString() });
+    seedCred(HUMAN_TARGET, "cred-human-b688");
+    let humanRefused = false;
+    try {
+      const human = await sched.dobj.revokeSignInFactors({ email: HUMAN_TARGET }, { method: "access" as const, email: "real-owner@acme.example", subject: "sub-real-owner", groups: [], sourceIp: null });
+      humanRefused = human.declined !== undefined;
+    } catch {
+      humanRefused = true;
+    }
+    ok("B-688: a non-SCIM caller with Require Approver on gets no SCIM exception on an Owner target", humanRefused === true || store.rawGet(`${PASSKEY_CRED_PREFIX}cred-human-b688`) !== undefined);
+    ok("B-688: and that Owner's credential survives", store.rawGet(`${PASSKEY_CRED_PREFIX}cred-human-b688`) !== undefined);
+
+    await store.delete(`${ROLE_SUBJECT_PREFIX}sub-${LEAVER}`);
+    await store.delete(`${ROLE_SUBJECT_PREFIX}sub-${HUMAN_TARGET}`);
+    await store.delete(`${PASSKEY_CRED_PREFIX}cred-human-b688`);
+    await ctx.setGate(OWNER, false);
+    await store.delete(`${ROLE_SUBJECT_PREFIX}${ctx.subjectOf(ctx.OWNER2)}`);
+  };
+
   try {
     await scimSkipProof();
+    await scimNonOwnerProof();
     // ===========================================================================================
     // SECTION A: the revoke clears all three stores at once, and the read agrees it did.
     // ===========================================================================================

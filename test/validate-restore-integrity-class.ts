@@ -31,6 +31,8 @@ import { buildArchive, buildSignedRoot, type RecipientEntry, type Signer } from 
 import { loadSigner, loadIdentity, verifierFrom } from "../src/keys-env.ts";
 import { openRun, type ObjectStore } from "../src/format/reader.ts";
 import { RunIntegrityError, isIntegrityFailure, usageError } from "../src/format/integrity-error.ts";
+import * as IntegrityErrors from "../src/format/integrity-error.ts";
+import * as RestoreReasons from "../src/restore-reasons.ts";
 import {
   classifyRestoreFailure,
   isReplicaFallbackReason,
@@ -49,6 +51,15 @@ import type { Env } from "../src/env.d.ts";
 import type { RestorePlan } from "../src/admin/restore-types.ts";
 import type { RootManifest } from "../src/format/manifest.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
+
+// The absent-segment names are read off the module namespaces, not imported by name. A named import of a
+// symbol the code under test lacks stops the whole file with a SyntaxError before one assertion runs, which
+// proves nothing; read this way, a tree without them runs every assertion and fails the ones that need them.
+const REASON_SEGMENT_MISSING: string =RestoreReasons.REASON_SEGMENT_MISSING;
+const RecordFailureTally = RestoreReasons.RecordFailureTally;
+const DanglingOnlyRestoreError = RestoreReasons.DanglingOnlyRestoreError;
+const danglingSegmentError = IntegrityErrors.danglingSegmentError;
+const isDanglingSegmentFailure = IntegrityErrors.isDanglingSegmentFailure;
 
 const RUN_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const NS = "ns_throwaway";
@@ -232,37 +243,71 @@ async function main(): Promise<void> {
     const missRes = (await runRestore(envFor(holed), { runId: RUN_ID, confirm: false })) as RestorePlan;
     ok("runRestore on a missing object reports a fallback-eligible availability reason", missRes.ok === false && isReplicaFallbackReason(missRes.reason) === true);
 
-    // INT-3 end to end: delete a `seg/` data object from an otherwise-intact, signed run. restoreRecord
-    // reaches the missing segment, restore-open.ts types it as a completeness integrity failure, and
-    // runRestore reports the NON-fallback integrity reason -- so withRunDestFallback would NEVER silently
-    // mask the deleted segment by reading a 3-2-1 replica.
+    // B-569 end to end: delete a `seg/` data object from an otherwise-intact, signed run. restoreRecord
+    // reaches the missing segment and restore-open.ts raises the absent-segment error. The dry-run reads EVERY
+    // record, finds that the only failure is that one absent segment, and runRestore reports
+    // REASON_SEGMENT_MISSING, which IS replica-fallback-eligible: the run is signed and intact, some bytes are
+    // simply not in this bucket, and a replica that holds them can serve the restore.
     const segHoled = new Map(objs);
     const segKey = [...segHoled.keys()].find((k) => k.startsWith("seg/"));
     ok("the sealed archive has at least one content-addressed segment object to delete", segKey !== undefined);
     if (segKey !== undefined) segHoled.delete(segKey);
     const segRes = (await runRestore(envFor(segHoled), { runId: RUN_ID, confirm: false })) as RestorePlan;
-    ok("runRestore on a deleted segment reports the non-fallback integrity reason", segRes.ok === false && segRes.reason === REASON_INTEGRITY);
-    ok("a deleted segment does NOT trigger replica fallback (integrity != availability)", isReplicaFallbackReason(segRes.reason) === false);
+    ok("runRestore on a deleted segment reports the segment-missing reason", segRes.ok === false && segRes.reason === REASON_SEGMENT_MISSING);
+    ok("a deleted segment (and nothing else wrong) triggers replica fallback", isReplicaFallbackReason(segRes.reason) === true);
+
+    // The same deleted segment through an APPLY (confirm:true): nothing is written, and the reason is the same.
+    const writes: string[] = [];
+    const envApply = envFor(segHoled);
+    (envApply as unknown as Record<string, unknown>)[`KV_${NS}`] = { put: async (k: string) => { writes.push(k); }, get: async () => null };
+    const segApply = (await runRestore(envApply, { runId: RUN_ID, confirm: true })) as RestorePlan;
+    ok("apply over a deleted segment reports the segment-missing reason", segApply.ok === false && segApply.reason === REASON_SEGMENT_MISSING);
+    ok("apply over a deleted segment wrote nothing", writes.length === 0);
+
+    // One absent segment AND one ALTERED segment: the altered record is a finding that wins. Dry-run and
+    // apply both report REASON_INTEGRITY (non-fallback), and the apply writes nothing.
+    const segKeys = [...objs.keys()].filter((k) => k.startsWith("seg/"));
+    ok("the sealed archive has at least three segment objects", segKeys.length >= 3);
+    const mixed = new Map(objs);
+    mixed.delete(segKeys[0]!);
+    const alteredSeg = new Uint8Array(mixed.get(segKeys[2]!)!);
+    const flipAt = Math.min(alteredSeg.length - 1, 5 + 16 + 4);
+    alteredSeg[flipAt] = alteredSeg[flipAt]! ^ 0xff;
+    mixed.set(segKeys[2]!, alteredSeg);
+    const mixedDry = (await runRestore(envFor(mixed), { runId: RUN_ID, confirm: false })) as RestorePlan;
+    ok("dry-run: one absent plus one altered segment reports integrity", mixedDry.ok === false && mixedDry.reason === REASON_INTEGRITY);
+    ok("dry-run: one absent plus one altered segment does NOT fall back", isReplicaFallbackReason(mixedDry.reason) === false);
+    const writes2: string[] = [];
+    const envMixed = envFor(mixed);
+    (envMixed as unknown as Record<string, unknown>)[`KV_${NS}`] = { put: async (k: string) => { writes2.push(k); }, get: async () => null };
+    const mixedApply = (await runRestore(envMixed, { runId: RUN_ID, confirm: true })) as { ok: boolean; reason?: string };
+    ok("apply: one absent plus one altered segment reports integrity", mixedApply.ok === false && mixedApply.reason === REASON_INTEGRITY);
+    ok("apply: one absent plus one altered segment wrote nothing", writes2.length === 0);
+
+    // An altered record that comes BEFORE the absent one stops the pass the same way.
+    const mixedFirst = new Map(objs);
+    mixedFirst.delete(segKeys[2]!);
+    const alteredFirst = new Uint8Array(mixedFirst.get(segKeys[0]!)!);
+    alteredFirst[flipAt] = alteredFirst[flipAt]! ^ 0xff;
+    mixedFirst.set(segKeys[0]!, alteredFirst);
+    const mixedFirstDry = (await runRestore(envFor(mixedFirst), { runId: RUN_ID, confirm: false })) as RestorePlan;
+    ok("dry-run: an altered segment before an absent one reports integrity", mixedFirstDry.ok === false && mixedFirstDry.reason === REASON_INTEGRITY);
+
+    // Every segment absent: still segment-missing (all failures are absent segments).
+    const allGone = new Map(objs);
+    for (const k of segKeys) allGone.delete(k);
+    const allGoneRes = (await runRestore(envFor(allGone), { runId: RUN_ID, confirm: false })) as RestorePlan;
+    ok("dry-run: every segment absent reports the segment-missing reason", allGoneRes.ok === false && allGoneRes.reason === REASON_SEGMENT_MISSING);
   }
 
-  console.log("-- 6. INT-3: a deleted SEGMENT is a completeness shortfall (integrity, non-fallback) --");
+  console.log("-- 6. INT-3: a deleted SEGMENT judged alone is integrity; a full pass over only absent segments is segment-missing --");
   {
-    // 6a. The classifier: a missing `seg/` object currently classifies as REASON_INTEGRITY (non-fallback),
+    // 6a. The classifier: ONE missing `seg/` error judged alone classifies as REASON_INTEGRITY (non-fallback),
     // distinct from a missing run-tree object (root/shard) which stays a fallback-eligible availability
-    // reason.
-    //
-    // THIS BLOCK PINS A KNOWN DIVERGENCE, NOT A DESIRED END STATE. It used to describe itself as "the
-    // engine-side analogue of the CLI coding a deleted segment as ExitIncomplete", and that citation is
-    // stale: the reader landed ExitDangling (13) at downpipe@e86b003 precisely because
-    // conflating an absent object with an altered one points an operator away from the replica that would
-    // have restored them. See the long note at the matching net in src/restore-reasons.ts for the evidence
-    // and for the structural reason the engine cannot follow yet, which is that its restore walk aborts on
-    // the FIRST failing record and so cannot compute the reader's dangling-only predicate.
-    //
-    // The assertions below therefore hold this behaviour STILL, on purpose. Do not relax them to make a
-    // reclassification pass: the reclassification is unsafe until the walk aggregates per-record failures,
-    // because a run with one absent segment and one altered record would fall back to a replica with the
-    // alteration never looked at.
+    // reason. A pass that reads only one record cannot tell an absent segment from an altered one that
+    // comes later, so it keeps the strict answer. The restore passes that read EVERY record (dry-run and
+    // apply, block 5 above) raise DanglingOnlyRestoreError when every failure was an absent segment, and
+    // that aggregate alone classifies as REASON_SEGMENT_MISSING.
     const segMissingErr = new Error(`object seg/ab/abcdef0123456789.seg is missing`);
     ok("classifier: a missing SEGMENT classifies to REASON_INTEGRITY (completeness shortfall)", classifyRestoreFailure(segMissingErr) === REASON_INTEGRITY);
     ok("classifier: a missing SEGMENT is NOT replica-fallback-eligible (surfaces loud, never falls back)", isReplicaFallbackReason(classifyRestoreFailure(segMissingErr)) === false);
@@ -274,6 +319,26 @@ async function main(): Promise<void> {
     const typed = new RunIntegrityError(`object seg/ab/abcdef0123456789.seg is missing`, "integrity");
     ok("a typed segment-missing RunIntegrityError is recognised as a structured integrity failure", isIntegrityFailure(typed) === true);
     ok("the typed segment-missing failure classifies to REASON_INTEGRITY", classifyRestoreFailure(typed) === REASON_INTEGRITY);
+    // 6c. The branded absent-segment error alone still classifies as integrity; only the aggregate a full pass
+    // raises is segment-missing, and the tally keeps a non-absent failure as the verdict.
+    try {
+      const branded = danglingSegmentError(`object seg/ab/abcdef0123456789.seg is missing`);
+      ok("a branded absent-segment error judged alone classifies to REASON_INTEGRITY", classifyRestoreFailure(branded) === REASON_INTEGRITY);
+      ok("DanglingOnlyRestoreError classifies to REASON_SEGMENT_MISSING", classifyRestoreFailure(new DanglingOnlyRestoreError(2)) === REASON_SEGMENT_MISSING);
+      ok("REASON_SEGMENT_MISSING is replica-fallback-eligible", isReplicaFallbackReason(REASON_SEGMENT_MISSING) === true);
+      ok("REASON_SEGMENT_MISSING maps to the coarse code object-missing", coarseRestoreTestReasonCode(REASON_SEGMENT_MISSING) === "object-missing");
+      ok("an unbranded integrity error is not a dangling failure", isDanglingSegmentFailure(typed) === false);
+      const tallyAbsent = new RecordFailureTally();
+      ok("tally: an absent segment does not stop the pass", tallyAbsent.noteFailure(branded) === false);
+      ok("tally: only absent segments yield DanglingOnlyRestoreError", tallyAbsent.verdict() instanceof DanglingOnlyRestoreError);
+      const tallyMixed = new RecordFailureTally();
+      tallyMixed.noteFailure(branded);
+      ok("tally: an altered record stops the pass", tallyMixed.noteFailure(typed) === true);
+      ok("tally: the verdict is the altered record, not the aggregate", tallyMixed.verdict() === typed);
+      ok("tally: nothing failed gives no verdict", new RecordFailureTally().verdict() === undefined);
+    } catch (e) {
+      ok(`the absent-segment brand and tally exist and run (${e instanceof Error ? e.message : String(e)})`, false);
+    }
     // (The end-to-end deleted-segment-through-runRestore proof lives in block 5, where the env factory is.)
   }
 

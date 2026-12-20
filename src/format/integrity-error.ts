@@ -131,6 +131,37 @@ export function usageError(message: string): RunIntegrityError {
   return new RunIntegrityError(message, "usage");
 }
 
+// A second non-enumerable brand, carried ONLY by the error a read-back store raises when a content-addressed
+// `seg/` object is ABSENT from the destination. It sits on an ordinary integrity-category RunIntegrityError, so
+// every classifier that does not look for it reads the error exactly as before: integrity, terminal, never a
+// replica walk. Only a caller that has inspected EVERY per-record failure of its pass may act on it (see
+// restore-reasons.ts danglingOnlyRestoreFailure).
+const DANGLING_BRAND = "__downpipeDanglingSegment" as const;
+
+/**
+ * danglingSegmentError builds the integrity-category RunIntegrityError for a `seg/` object that is ABSENT
+ * from the destination (not altered: the store returned no bytes at all). Its category is "integrity", so a
+ * single such error still classifies as REASON_INTEGRITY everywhere. The extra brand lets a restore pass that
+ * has read every record tell "every failure was an absent segment" (a fault a replica copy can remedy) from a
+ * pass that also met an altered record (a finding that must stop the walk). The message is the coarse store
+ * text only: it carries the engine-written object key and nothing a customer wrote.
+ */
+export function danglingSegmentError(message: string): RunIntegrityError {
+  const e = new RunIntegrityError(message, "integrity");
+  Object.defineProperty(e, DANGLING_BRAND, { value: true, enumerable: false });
+  return e;
+}
+
+/**
+ * isDanglingSegmentFailure reports whether a caught value is the absent-segment error danglingSegmentError
+ * builds. It is true ONLY for a recognised integrity failure that carries the brand; an altered segment, a
+ * failed hash, a plain Error or any other category is false, so the strict answer is the default.
+ */
+export function isDanglingSegmentFailure(e: unknown): boolean {
+  if (integrityCategoryOf(e) !== "integrity") return false;
+  return (e as Record<string, unknown>)[DANGLING_BRAND] === true;
+}
+
 /**
  * isIntegrityFailure reports whether a caught value is a structured reader integrity/freshness
  * failure, i.e. a NON-fallback fault. It is realm-tolerant: it accepts a genuine instanceof, the

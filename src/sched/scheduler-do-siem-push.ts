@@ -9,7 +9,7 @@
 import { isWrappedSecret, type WrappedSecret } from "../admin/config-secret.ts";
 import type { AuthMethod } from "../admin/identity.ts";
 import { validateAddressing, validateStorageClass } from "../dest/factory.ts";
-import { canonicaliseBareHost, isAllowedWebhookUrl, isInternalSinkHost } from "../notify.ts";
+import { canonicaliseBareHost, isAllowedWebhookUrl, isInternalSinkHost } from "../notify.ts"; import { isPlainSyslogHost } from "../notify/syslog-host.ts";
 import {
   AuthError,
   isForbiddenPushHeaderName,
@@ -153,7 +153,7 @@ function buildPushSyslogTarget(raw: unknown): PushSyslogTarget {
     throw new Error("push destination syslog target is required for the syslog-tls sink (missing fields)");
   }
   const o = raw as Record<string, unknown>;
-  const host = typeof o.host === "string" ? o.host.trim() : "";
+  const host = typeof o.host === "string" ? o.host.trim() : ""; /* A present host that is not a plain host name or IP literal is refused here; "endpoint" files it as endpoint-invalid. An empty host falls to the missing-fields throw below. */ if (host !== "" && !isPlainSyslogHost(host)) throw new Error("push destination syslog endpoint host must be a plain host name or IP address, with no port, path or credentials");
   if (host === "") throw new Error("push destination syslog target needs a host (missing fields)");
   if (isInternalSinkHost(canonicaliseBareHost(host))) {
     // The word "endpoint" is load-bearing: classifyPushRejectReason files a throw carrying it as

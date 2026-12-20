@@ -9,6 +9,7 @@ import { type Caller, isCookieBorneMethod } from "./identity.ts";
 import { callerHeaders, rateLimited } from "./router-core.ts";
 import { type AdminRuntime, doURL, type RouterCtx, recordAuthSignalEdge, recordAuthzRefusalEdge } from "./router-helpers.ts";
 import { routeAuthChangeAlert } from "./router-notify.ts";
+import { noteSiteFault } from "./site-faults.ts";
 import { passkeyOriginAndRpId } from "./router-session.ts";
 import { csrfDoubleSubmitFailClass, readSessionCookie, sessionSetCookie } from "./session.ts"; import { readJsonObjectOrEmpty } from "../util/json-body.ts";
 
@@ -226,7 +227,24 @@ export async function handleAccountSession(ctx: RouterCtx): Promise<Response | n
       const limited = await rateLimited(scheduler, caller);
       if (limited) return limited;
       const body = (await req.json()) as { email?: string };
-      return scheduler.fetch(doURL("/passkey/session/terminate-user"), { method: "POST", body: JSON.stringify(body), headers: callerHeaders(caller) });
+      const termResp = await scheduler.fetch(doURL("/passkey/session/terminate-user"), { method: "POST", body: JSON.stringify(body), headers: callerHeaders(caller) });
+      // EMERGENCY PATH. With Require Approver on this route is never queued, so it always raises the takeover
+      // signal (V6.3.7) as well as its audit row; the DO marks the reply `emergency` only in that state. With the
+      // gate off the call is the ordinary one and raises nothing. The reply is returned untouched.
+      if (termResp.status === 200) {
+        let emergency = false;
+        try {
+          emergency = ((await termResp.clone().json()) as { emergency?: unknown }).emergency === true;
+        } catch (e) {
+          noteSiteFault("admin.terminate-user-body", e);
+        }
+        if (emergency) {
+          const w = routeAuthChangeAlert(env, scheduler, "auth-credential-change", "credential-change", `A member's sessions were ended under Require Approver${caller.email ? ` by ${caller.email}` : ""}.`);
+          if (runtime?.waitUntil) runtime.waitUntil(w);
+          else void w;
+        }
+      }
+      return termResp;
     }
     // STEP-UP re-auth (ASVS V7.5.1/V7.5.3). begin issues a fresh WebAuthn assertion challenge for the caller's
     // OWN passkeys; finish verifies it and mints a single-use step-up token the console presents on the retry
@@ -285,7 +303,23 @@ export async function handleAccountSession(ctx: RouterCtx): Promise<Response | n
       if (csrf) return csrf;
       const limited = await rateLimited(scheduler, caller);
       if (limited) return limited;
-      return scheduler.fetch(doURL("/passkey/session/terminate-all"), { method: "POST", headers: callerHeaders(caller) });
+      const allResp = await scheduler.fetch(doURL("/passkey/session/terminate-all"), { method: "POST", headers: callerHeaders(caller) });
+      // EMERGENCY PATH, like terminate-user: never queued, so under Require Approver it raises the takeover signal
+      // (V6.3.7) beside its audit row. The DO marks the reply `emergency` only in that state. Reply returned untouched.
+      if (allResp.status === 200) {
+        let emergency = false;
+        try {
+          emergency = ((await allResp.clone().json()) as { emergency?: unknown }).emergency === true;
+        } catch (e) {
+          noteSiteFault("admin.terminate-all-body", e);
+        }
+        if (emergency) {
+          const w = routeAuthChangeAlert(env, scheduler, "auth-credential-change", "credential-change", `Every session was ended under Require Approver${caller.email ? ` by ${caller.email}` : ""}.`);
+          if (runtime?.waitUntil) runtime.waitUntil(w);
+          else void w;
+        }
+      }
+      return allResp;
     }
     default:
       return null;

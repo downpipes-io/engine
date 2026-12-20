@@ -25,6 +25,7 @@
 import { SchedulerDO } from "../src/sched/scheduler-do.ts";
 import { encodeCaller, CALLER_HEADER, type Caller, type Capability } from "../src/admin/identity.ts";
 import { APPROVAL_MIN_DWELL_MS, approvalKey, APPROVAL_TTL_MS, RESTORE_APPLY_LEASE_MS, type RestoreApproval } from "../src/admin/approvals.ts";
+import { pruneApprovalKey, type PruneApproval } from "../src/admin/prune-approvals.ts";
 import { DRILL_EVIDENCE_CAP, DRILL_EVIDENCE_PREFIX, ORG_POLICY_KEY } from "../src/sched/scheduler-do-records.ts";
 import { ageRecord, notePlanAnchor, seedBoundRole } from "./testutil.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -600,6 +601,68 @@ async function main(): Promise<void> {
     await s.storage.put(`planseen:${PH_SWEPT}`, { at: Date.now() - (APPROVAL_TTL_MS + RESTORE_APPLY_LEASE_MS + 60_000) });
     const reNoted = (await (await call("/restore/plan-seen", null, { planHash: PH_SWEPT, plannedAt: Date.now() })).json()) as { noted: boolean };
     ok("[plan-seen] a stale anchor is swept and the fresh preview re-anchors", reNoted.noted === true);
+  }
+
+  // ===========================================================================================
+  // SECTION 12 (B-692): the restore and prune approvals STORE the normalised subject (outer whitespace
+  //             trimmed, the form authority keys on) for both the maker and the checker, the requester's
+  //             inbox matches in that form, and a subject the DO's normaliseSubject rejects is refused at
+  //             request and at approve rather than stored.
+  // ===========================================================================================
+  {
+    const PH_STORE = planOf("b692-store-plan");
+    const PH_STORE_PRUNE = planOf("b692-store-prune-plan");
+    const paddedMaker: Caller = { ...operator, subject: "  sub|op  " };
+    const paddedChecker: Caller = { ...approver2, subject: " sub|ap2\t" };
+
+    // --- restore ---
+    const created = await call("/restore/request", paddedMaker, { planHash: PH_STORE, runId: "run-b692", reason: "padded maker" });
+    const rec = (await created.json()) as RestoreApproval;
+    ok("[b692 restore] a padded maker subject is stored trimmed in the response", created.status === 200 && rec.requesterSubject === "sub|op");
+    ok("[b692 restore] and in the persisted record", (await s.storage.get<RestoreApproval>(approvalKey(PH_STORE)))?.requesterSubject === "sub|op");
+    const paddedList = (await (await call("/restore/approvals", paddedMaker, undefined, "GET")).json()) as RestoreApproval[];
+    ok("[b692 restore] the padded requester sees their own request in the inbox", Array.isArray(paddedList) && paddedList.some((r) => r.planHash === PH_STORE));
+    const selfPadded = await call("/restore/approve", { ...approver, subject: " sub|op " }, { planHash: PH_STORE });
+    ok("[b692 restore] the same subject presented padded cannot approve its own request", selfPadded.status === 400 && /cannot approve your own request/.test(await errOf(selfPadded)));
+    ageRecord(s.storage, approvalKey(PH_STORE), "requestedAt", AGE_PAST_DWELL);
+    const approved = await call("/restore/approve", paddedChecker, { planHash: PH_STORE });
+    const apRec = (await approved.json()) as RestoreApproval;
+    ok("[b692 restore] a padded checker subject is stored trimmed", approved.status === 200 && apRec.status === "approved" && apRec.approverSubject === "sub|ap2");
+    ok("[b692 restore] and in the persisted record", (await s.storage.get<RestoreApproval>(approvalKey(PH_STORE)))?.approverSubject === "sub|ap2");
+
+    // A subject the DO rejects (control character, blank, over-long) is refused, and nothing is stored.
+    const badSubjects: [string, string][] = [["a control character", "sub|bad\u0001"], ["blank", "   "], ["over-long", "s".repeat(5000)]];
+    for (const [what, subject] of badSubjects) {
+      const PH_BAD = planOf(`b692-bad-${what.replace(/\W+/g, "-")}`);
+      const bad = await call("/restore/request", { ...operator, subject }, { planHash: PH_BAD, runId: "run-b692-bad", reason: "bad subject" });
+      ok(`[b692 restore] a request from a subject that is ${what} is refused (400, attributable identity)`, bad.status === 400 && /attributable identity/.test(await errOf(bad)));
+      ok(`[b692 restore] and no record is stored for it (${what})`, (await s.storage.get(approvalKey(PH_BAD))) === undefined);
+    }
+    await call("/restore/request", operator, { planHash: planOf("b692-bad-approve-plan"), runId: "run-b692-ba", reason: "for a bad approver" });
+    ageRecord(s.storage, approvalKey(planOf("b692-bad-approve-plan")), "requestedAt", AGE_PAST_DWELL);
+    const badApprove = await call("/restore/approve", { ...approver, subject: "sub|bad\u0001" }, { planHash: planOf("b692-bad-approve-plan") });
+    ok("[b692 restore] an approve from a subject the DO rejects is refused (400, attributable identity)", badApprove.status === 400 && /attributable identity/.test(await errOf(badApprove)));
+    ok("[b692 restore] and the record stays requested", (await s.storage.get<RestoreApproval>(approvalKey(planOf("b692-bad-approve-plan"))))?.status === "requested");
+
+    // --- prune ---
+    const pruneBody = { planHash: PH_STORE_PRUNE, downpipeId: "dp_b692", retainedRuns: 2, supersededRuns: 1, reason: "padded maker" };
+    const pRec = await s.dobj.requestPruneApproval(pruneBody, paddedMaker);
+    ok("[b692 prune] a padded maker subject is stored trimmed in the response", pRec.requesterSubject === "sub|op");
+    ok("[b692 prune] and in the persisted record", (await s.storage.get<PruneApproval>(pruneApprovalKey(PH_STORE_PRUNE)))?.requesterSubject === "sub|op");
+    const pList = await s.dobj.listPruneApprovals(paddedMaker, false);
+    ok("[b692 prune] the padded requester sees their own request in the inbox", pList.some((r) => r.planHash === PH_STORE_PRUNE));
+    const pSelf = await s.dobj.approvePruneApproval({ planHash: PH_STORE_PRUNE }, { ...approver, subject: " sub|op " }).then(() => "approved", (e: unknown) => String((e as Error).message));
+    ok("[b692 prune] the same subject presented padded cannot approve its own request", /cannot approve your own request/.test(pSelf));
+    ageRecord(s.storage, pruneApprovalKey(PH_STORE_PRUNE), "requestedAt", AGE_PAST_DWELL);
+    const pAp = await s.dobj.approvePruneApproval({ planHash: PH_STORE_PRUNE }, paddedChecker);
+    ok("[b692 prune] a padded checker subject is stored trimmed", pAp.status === "approved" && pAp.approverSubject === "sub|ap2");
+    ok("[b692 prune] and in the persisted record", (await s.storage.get<PruneApproval>(pruneApprovalKey(PH_STORE_PRUNE)))?.approverSubject === "sub|ap2");
+    for (const [what, subject] of badSubjects) {
+      const PH_PBAD = planOf(`b692-prune-bad-${what.replace(/\W+/g, "-")}`);
+      const refused = await s.dobj.requestPruneApproval({ ...pruneBody, planHash: PH_PBAD }, { ...operator, subject }).then(() => "stored", (e: unknown) => String((e as Error).message));
+      ok(`[b692 prune] a request from a subject that is ${what} is refused (attributable identity)`, /attributable identity/.test(refused));
+      ok(`[b692 prune] and no record is stored for it (${what})`, (await s.storage.get(pruneApprovalKey(PH_PBAD))) === undefined);
+    }
   }
 
   console.log(failures === 0 ? "\nVALIDATE-COV-SCHED-SCHEDULER-DO-RESTORE-APPROVAL VECTORS PASS" : `\n${failures} FAILURE(S)`);

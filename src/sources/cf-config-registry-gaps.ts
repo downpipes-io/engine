@@ -49,7 +49,6 @@ export const CF_CONFIG_SURFACES_GAPS: CfConfigSurface[] = [
   { id: "dlp-settings", scope: "account", restoreTier: "idempotent", read: one((i) => `/accounts/${i.accountId}/dlp/settings`), write: writeSingleObject((i) => `/accounts/${i.accountId}/dlp/settings`, "PATCH", "dlp-settings") },
 
   // ---- account: Zero Trust risk scoring. 403 on a Free account (entitlement), captured on an entitled one. ----
-  { id: "zt-risk-scoring-behaviors", scope: "account", restoreTier: "idempotent", read: one((i) => `/accounts/${i.accountId}/zt_risk_scoring/behaviors`) },
   { id: "zt-risk-scoring-integrations", scope: "account", restoreTier: "ordered", read: list((i) => `/accounts/${i.accountId}/zt_risk_scoring/integrations`) },
 
   // ---- account: Cloudflare Tunnel routing and WARP. teamnet is the tunnel route table, which decides

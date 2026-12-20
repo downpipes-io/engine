@@ -656,7 +656,7 @@ export function classifyRestoreFaultClass(reason: string | undefined): RestoreFa
   if (m.includes("not found in run") || m.includes("table not found") || m.includes("database not found") || m.includes("cannot be combined")) return "scope-miss";
   // Availability.
   if (m.includes("only copy was on a removed destination")) return "origin-removed";
-  if (m === "object missing") return "object-missing";
+  if (m === "object missing" || m === "segment objects missing at this destination") return "object-missing";
   if (m === "destination access error" || m.startsWith("destination access error (")) return "dest-access";
   if (m === "recovery check failed") return "recovery-check";
   return "other";
