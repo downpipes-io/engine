@@ -78,7 +78,7 @@ export function PruneApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       if (existingStatus === "approved" || existingStatus === "applying") {
         throw new Error("an approval already exists for this plan; consume or reject it before re-requesting");
       }
-      const requesterSubject = caller ? caller.subject : null;
+      const requesterSubject = caller ? this.normaliseSubject(caller.subject) : null; // stored in the form authority keys on; see requestRestore
       const requestedBy = caller?.email ? caller.email : null;
       if (requesterSubject === null) {
         throw new Error("dual control requires an attributable identity; the bare-token fallback cannot raise a request");
@@ -121,7 +121,7 @@ export function PruneApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       const now = Date.now();
       const record = await this.readPruneApprovalRecord(req.planHash);
       if (record === null) throw new Error("no such request");
-      const checkerSubject = caller ? caller.subject : null;
+      const checkerSubject = caller ? this.normaliseSubject(caller.subject) : null;
       const checkerEmail = caller?.email ? caller.email : null;
       if (checkerSubject === null) {
         throw new Error("dual control requires an attributable identity; the bare-token fallback cannot approve");
@@ -182,7 +182,7 @@ export function PruneApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     async listPruneApprovals(caller: { email: string | null; subject: string | null; role: Role } | null, callerIsApprover: boolean): Promise<PruneApproval[]> {
       const now = Date.now();
       const map = await this.state.storage.list<PruneApproval>({ prefix: PRUNE_APPROVAL_PREFIX });
-      const subject = caller ? caller.subject : null;
+      const subject = caller ? this.normaliseSubject(caller.subject) : null;
       const visible = [...map.values()].filter((r) => canRequesterSeePrune(r, subject, callerIsApprover));
       return visible.map((r) => viewPruneStatus(r, now)).sort((a, b) => (a.requestedAt < b.requestedAt ? 1 : a.requestedAt > b.requestedAt ? -1 : 0));
     }

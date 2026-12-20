@@ -115,7 +115,6 @@ const SURFACE_CATEGORY: Record<string, string> = {
   "zone-setting-speed-brain": "DNS & core",
   "zone-setting-ssl-automatic-mode": "DNS & core",
   "zone-setting-zaraz-default": "DNS & core",
-  "zt-risk-scoring-behaviors": "Zero Trust",
   "zt-risk-scoring-integrations": "Zero Trust",
 
   dns: "DNS & core", "dns-settings": "DNS & core", "zone-settings": "DNS & core", "managed-headers": "DNS & core", "url-normalization": "DNS & core",
@@ -384,7 +383,6 @@ const SURFACE_LABEL: Record<string, string> = {
   "zone-setting-speed-brain": "Zone setting: speed brain",
   "zone-setting-ssl-automatic-mode": "Zone setting: ssl automatic mode",
   "zone-setting-zaraz-default": "Zone setting: zaraz default",
-  "zt-risk-scoring-behaviors": "Zero Trust risk behaviours",
   "zt-risk-scoring-integrations": "Zero Trust risk integrations",
 
   dns: "DNS records", "dns-settings": "DNS settings", "zone-settings": "Zone settings", "managed-headers": "Managed transform headers", "url-normalization": "URL normalization",

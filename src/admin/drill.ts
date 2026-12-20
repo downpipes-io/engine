@@ -287,7 +287,12 @@ export async function runDrill(env: Env, runId: string, destOverride?: RuntimeDe
     };
     // allowStale so the drill reports recoverability + freshness rather than failing on
     // an older run; the result surfaces isLatest for the operator.
-    const run = await openRun(store, runId, identity, verifier, { verifyFreshness: true, allowStale: true, ...(minRunlogIndex !== undefined ? { minRunlogIndex } : {}) });
+    // checkRecoveryBundle: the drill also verifies the destination's recovery bundle (_RECOVERY/<version>/:
+    // FORMAT.md, RECOVER.md, signer.pub, SHA384SUMS and its signature) under the pinned signer. Offline
+    // recovery reads that bundle, so a drill that passed over a missing or tampered bundle would certify a
+    // recovery path that does not work. A bundle fault fails the drill with its own classified reason, and
+    // a missing bundle object is named in missingObjectKey like any other archive object.
+    const run = await openRun(store, runId, identity, verifier, { verifyFreshness: true, allowStale: true, checkRecoveryBundle: true, ...(minRunlogIndex !== undefined ? { minRunlogIndex } : {}) });
     // The Run owns the master until it is disposed, and every return below leaves this block, so the
     // finally is what guarantees the master does not outlive the drill on any of them.
     try {

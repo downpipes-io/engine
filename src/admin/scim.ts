@@ -213,11 +213,11 @@ async function revokeSignInFactorsFirst(env: Env, scheduler: ReturnType<typeof s
     recordScimSignal(env, "scim-offboard-revoke-failed", waitUntil);
     return;
   }
-  // THE REVOKE'S OWN AUDIT ROW IS CONDITIONAL: it is written only when a way in was actually closed
-  // (`revocationClosedAWayIn`), so a revoke that ran correctly and found nothing live writes nothing at all.
-  // On this unattended route that would be indistinguishable from a revoke that was never issued, and the
-  // audit is the only witness there is. So the SCIM side records what it saw from the RETURN VALUE, which
-  // exists either way.
+  // THE REVOKE WRITES ITS OWN AUDIT ROW FOR THE SCIM CALLER whether or not a way in was closed: a revoke that
+  // closed something and one that found nothing live both record a `signin-factor-revoke` row naming the SCIM
+  // caller, so a nothing-live revoke is distinguishable from one that was never issued. (For any other caller
+  // the row is written only when a way in was closed, `revocationClosedAWayIn`.) The SCIM side still records
+  // what it saw from the RETURN VALUE, as a signal, which exists either way.
   try {
     const body = JSON.parse(text) as { declined?: unknown; revoked?: { passkeyCredentials?: number; recovery?: boolean; invitesLive?: number } };
     if (body.declined === "unattended-owner") {

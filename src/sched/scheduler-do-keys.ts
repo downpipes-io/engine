@@ -56,10 +56,10 @@ export const PASSKEY_SESSION_KEY_KEY = "passkeySessionKey";
 // compromise would destroy the break-glass they would need if the compromise were real. A recovery code
 // must survive a global sign-out; a session token must not.
 //
-// MIGRATION (zero re-hash): the record is materialised lazily and, on an account that predates this key, it
-// ADOPTS THE CURRENT SESSION KEY BYTES VERBATIM. Every recovery hash already stored was computed under those
-// exact bytes, so they keep verifying with no record rewrite, no re-mint and no window in which a banked code
-// is dead. See recoverySigningKey() in scheduler-do-recovery.ts for the ordering that makes this safe.
+// The record is materialised lazily. On a new install it is a fresh CSPRNG key, separate from the session
+// key. When recovery records with no keyProof exist (minted under the session key bytes) and a valid session
+// key exists, it is a copy of those bytes, flagged adoptedFromSessionKey with sessionKeyCreatedAt, so every
+// banked code keeps verifying. See recoverySigningKey() in scheduler-do-recovery.ts.
 export const RECOVERY_SIGNING_KEY_KEY = "recoverySigningKey";
 // BEACON_STATE_KEY holds the OUTCOME of the most recent opt-in vendor-beacon POST (cron/beacon-emit.ts
 // posts it here after each attempt; absent until the first attempt, which only happens when the beacon is
@@ -235,6 +235,6 @@ export const STEPUP_TOKEN_PREFIX = "stepupToken:";
 export const SIGNIN_CONTEXT_PREFIX = "signinctx:";
 // CONFIG_HISTORY_SIGNING_KEY_KEY holds the HMAC-SHA-256 key the config history digests are signed and verified
 // under. It is separate from the session key because terminate-all deletes the session key, and a history
-// signed under it would then fail its digest check at its first version. The record is materialised lazily and
-// adopts the current session key bytes verbatim, so every digest already stored keeps verifying.
+// signed under it would then fail its digest check at its first version. On a new install it is a fresh
+// CSPRNG key; for a history signed under the session key bytes it is a copy of them. See the accessor.
 export const CONFIG_HISTORY_SIGNING_KEY_KEY = "configHistorySigningKey";

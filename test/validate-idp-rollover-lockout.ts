@@ -325,8 +325,23 @@ async function seedUsableRecoverySet(storage: MockStorage, email: string, opts: 
   const preSplit = await sMigrate.get<{ key: string }>(RECOVERY_SIGNING_KEY_KEY);
   await sMigrate.delete(RECOVERY_SIGNING_KEY_KEY);
   await sMigrate.put("passkeySessionKey", { key: preSplit!.key, createdAt: "2026-06-01T00:00:00.000Z" });
+  // A pre-split record carries no keyProof: the witness is written only under a stored recovery key.
+  const preSplitRec = (await sMigrate.get<{ keyProof?: string }>(`${RECOVERY_PREFIX}founder@acme.example`))!;
+  delete preSplitRec.keyProof;
+  await sMigrate.put(`${RECOVERY_PREFIX}founder@acme.example`, preSplitRec);
   const lpMigrate = await lockout(dMigrate);
   ok("lockoutPreflight: a pre-split record with the session key still in place IS recoveryReady (adoption preserves it)", lpMigrate.recoveryReady === true && lpMigrate.recoveryReadyReason === "ok");
+
+  // (2h-b) The copy rule is narrow. A record that carries keyProof was minted under a stored recovery key, so
+  // with that key record gone the session key is not copied and the codes read orphaned.
+  const { storage: sProof, dobj: dProof } = makeEnv();
+  await seedFounderOwner(sProof);
+  await seedUsableRecoverySet(sProof, "founder@acme.example");
+  const proofKey = await sProof.get<{ key: string }>(RECOVERY_SIGNING_KEY_KEY);
+  await sProof.delete(RECOVERY_SIGNING_KEY_KEY);
+  await sProof.put("passkeySessionKey", { key: proofKey!.key, createdAt: "2026-06-01T00:00:00.000Z" });
+  const lpProof = await lockout(dProof);
+  ok("lockoutPreflight: a keyProof record with no recovery key is NOT recoveryReady (no copy of the session key)", lpProof.recoveryReady === false && lpProof.recoveryReadyReason === "recovery-codes-orphaned-from-key");
 
   // (2i) The same account AFTER the adoption ran and the session key was deleted by terminate-all. The
   // adoption stamps the adopted key's own birth date, so continuity is still provable and the account stays

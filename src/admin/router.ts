@@ -66,7 +66,7 @@ import { handleIdentity } from "./router-identity.ts";
 import { handleOidc, handleSaml } from "./router-idp-web.ts";
 import { handleKeys } from "./router-keys.ts";
 import { handleRunlog } from "./router-runlog.ts";
-import { DISARM_POLICY_BY_KIND, routeDualControlDisarmAlert } from "./router-notify.ts";
+import { DISARM_POLICY_BY_KIND, routeAuthChangeAlert, routeDualControlDisarmAlert } from "./router-notify.ts";
 import { handleOps } from "./router-ops.ts";
 import { handleOtlpPush } from "./router-otlp-push.ts";
 import { handlePipelines } from "./router-pipelines.ts";
@@ -84,7 +84,7 @@ import {
 import { handleStatus } from "./router-status.ts";
 import { handleTestFault } from "./router-test-fault.ts";
 import { handleUpdates } from "./router-updates.ts";
-import { adminTokenFingerprint, originFailClass, readSessionCookie, sessionSetCookie } from "./session.ts"; import { readJsonOrNull } from "../util/json-body.ts";
+import { adminTokenFingerprint, originFailClass, readSessionCookie, sessionSetCookie } from "./session.ts"; import { noteSiteFault } from "./site-faults.ts"; import { readJsonOrNull } from "../util/json-body.ts";
 
 // The admin API the in-account console calls. Every route forwards to the scheduler
 // Durable Object, which is the single authority for schedules, the run lock and the
@@ -631,11 +631,35 @@ export async function handleAdmin(req: Request, env: Env, runtime?: AdminRuntime
       // Forward the id (from the path) to the DO route in the body + the caller header so the DO
       // re-resolves the approver's authority and records both actors. The inbound body is ignored (the id
       // is the only input, and it comes from the trusted path segment, not a client field).
-      return scheduler.fetch(doURL(`/config/changes/${changeAction.action}`), {
+      const changeResp = await scheduler.fetch(doURL(`/config/changes/${changeAction.action}`), {
         method: "POST",
         body: JSON.stringify({ id: changeAction.id }),
         headers: callerHeaders(caller),
       });
+      // TAKEOVER SIGNAL (ASVS V6.3.7) for an APPROVED sign-in factor revoke or passkey delete. The direct routes
+      // alert on the 200 they answer, and only when the call removed something (router-account-session.ts); with
+      // Require Approver on the call runs here instead, on the approve, so the same signal fires here on the
+      // same condition: the DO stamps removedAccess on the applied record from the apply's own result. The body
+      // is read from a clone and the caller gets the DO's response untouched. A 200 whose body cannot be read as
+      // a change record, or has no kind, is recorded as a site fault, because that is the one way this alert is
+      // lost without a trace if the record's shape ever changes.
+      if (changeAction.action === "approve" && changeResp.status === 200) {
+        try {
+          const rec = (await changeResp.clone().json()) as { kind?: unknown; status?: unknown; removedAccess?: unknown };
+          if (typeof rec.kind !== "string" || typeof rec.status !== "string") {
+            noteSiteFault("admin.config-change-approve-body", new Error("approve body has no kind or status"));
+          } else if (rec.status === "applied" && rec.removedAccess === true) {
+            if (rec.kind === "signin-factors-revoke") {
+              fireInBackground(routeAuthChangeAlert(env, scheduler, "auth-credential-change", "credential-change", `Every sign-in factor was revoked for a member${caller.email ? `, approved by ${caller.email}` : ""}.`));
+            } else if (rec.kind === "passkey-credential-delete") {
+              fireInBackground(routeAuthChangeAlert(env, scheduler, "auth-credential-change", "credential-change", `A passkey credential was revoked${caller.email ? `, approved by ${caller.email}` : ""}.`));
+            }
+          }
+        } catch (e) {
+          noteSiteFault("admin.config-change-approve-body", e);
+        }
+      }
+      return changeResp;
     }
   }
   // OPT-IN dual control for the HIGH-BLAST-RADIUS OWNER OPERATIONS: approve/reject a PENDING owner action.

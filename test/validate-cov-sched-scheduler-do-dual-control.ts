@@ -12,7 +12,7 @@
 // Run: node test/validate-cov-sched-scheduler-do-dual-control.ts
 
 import { buildContext } from "./validate-owner-action-dualcontrol-harness.ts";
-import { ownerActionHash, ownerActionKey, type PendingOwnerAction } from "../src/admin/owner-action.ts";
+import { isArmedOwnerAction, ownerActionHash, ownerActionKey, type PendingOwnerAction } from "../src/admin/owner-action.ts";
 import { APPROVAL_MIN_DWELL_MS } from "../src/admin/approvals.ts";
 import { encodeCaller, type Caller } from "../src/admin/identity.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -255,6 +255,83 @@ async function main(): Promise<void> {
       ok("[approve] an unknown-kind record fails the integrity kind guard", apBadKind.status === 400 && /unknown kind and cannot be carried out/.test(await errOf(apBadKind)));
       const rjBadKind = await doFetch("/owner-actions/reject", ownerCaller(OWNER), { id: badKind.id });
       ok("[reject] a record with an unknown kind is refused (unknown kind guard)", rjBadKind.status === 400 && /unknown kind/.test(await errOf(rjBadKind)));
+    }
+
+    // ===========================================================================================
+    // SECTION F2: maker != checker holds when one person presents a differently written identity. A subject
+    // with outer whitespace, or an email in another letter case or Unicode form under a second subject, is
+    // refused as a self-approval; a record queued earlier holding a raw subject is compared the same way; a
+    // different person still approves.
+    // ===========================================================================================
+    {
+      const selfRefused = async (r: Response): Promise<boolean> => r.status === 400 && /cannot approve your own action/.test(await errOf(r));
+      const queue = async (label: string, maker: Caller): Promise<string> => {
+        const p = await doFetch("/destinations", maker, { label, config: destConfig(`${label}-bucket`) });
+        const id = ((await p.json()) as { id?: string }).id ?? "";
+        ageOwnerAction(id);
+        return id;
+      };
+      const labels = async (): Promise<(string | undefined)[]> => (await listDestinations()).destinations.map((d) => d.label);
+
+      // (1) the maker's subject carries outer whitespace; the checker is the same subject, trimmed, under a
+      //     second email. The stored maker subject is the trimmed form, so the subject axis matches.
+      const paddedMaker: Caller = { ...ownerCaller(OWNER), subject: `${subjectOf(OWNER)} ` };
+      const padId = await queue("b691-pad", paddedMaker);
+      ok("[b691] the stored maker subject is the trimmed form", sched.storage.rawGet<PendingOwnerAction>(ownerActionKey(padId))?.proposedBySubject === subjectOf(OWNER));
+      const padSelf = await doFetch("/owner-actions/approve", { ...ownerCaller(OWNER2), subject: subjectOf(OWNER) }, { id: padId });
+      ok("[b691] a padded maker subject cannot be approved by the same subject under another email", await selfRefused(padSelf));
+      ok("[b691] the refused padded action did not run", !(await labels()).includes("b691-pad"));
+
+      // (2) an old record holding the raw padded subject is compared in the trimmed form.
+      const legacy = await putCrafted({ kind: "dest-put", params: { label: "b691-legacy", config: destConfig("b691-legacy-bucket") }, status: "pending", proposedBySubject: ` ${subjectOf(OWNER)} `, proposedAt: new Date(Date.now() - AGE_PAST_DWELL).toISOString() });
+      const legacySelf = await doFetch("/owner-actions/approve", { ...ownerCaller(OWNER2), subject: subjectOf(OWNER) }, { id: legacy.id });
+      ok("[b691] an old record holding a raw maker subject still refuses a self-approval", await selfRefused(legacySelf));
+
+      // (3) the same address in another letter case, and in another Unicode form, under a second subject.
+      // The Unicode pair is written with explicit escapes so the two forms cannot be flattened to one by an
+      // editor: NFC is the precomposed U+00E9, NFD is "e" followed by the combining acute accent U+0301.
+      const EMAIL_NFC = String("rené@acme.example");
+      const EMAIL_NFD = String("rené@acme.example");
+      ok("[b692] the Unicode pair holds one NFC form and one NFD form that differ as strings", EMAIL_NFC !== EMAIL_NFD && EMAIL_NFC === EMAIL_NFC.normalize("NFC") && EMAIL_NFD !== EMAIL_NFD.normalize("NFC") && EMAIL_NFD.normalize("NFC") === EMAIL_NFC);
+      const caseId = await queue("b691-case", { ...ownerCaller(OWNER), email: OWNER.toUpperCase() });
+      const caseSelf = await doFetch("/owner-actions/approve", { ...ownerCaller(OWNER2), email: OWNER }, { id: caseId });
+      ok("[b691] a case-differing email under a second subject cannot self-approve", await selfRefused(caseSelf));
+      const nfcId = await queue("b691-nfc", { ...ownerCaller(OWNER), email: EMAIL_NFC });
+      const nfcSelf = await doFetch("/owner-actions/approve", { ...ownerCaller(OWNER2), email: EMAIL_NFD }, { id: nfcId });
+      ok("[b691] an email in another Unicode form under a second subject cannot self-approve", await selfRefused(nfcSelf));
+      ok("[b691] none of the refused actions ran", !(await labels()).some((l) => l !== undefined && ["b691-legacy", "b691-case", "b691-nfc"].includes(l)));
+
+      // (4) a different person still approves a padded maker's action.
+      const okAp = await doFetch("/owner-actions/approve", ownerCaller(OWNER2), { id: padId });
+      ok("[b691] a different person still approves (200, executed)", okAp.status === 200 && ((await okAp.json()) as PendingOwnerAction).status === "executed" && (await labels()).includes("b691-pad"));
+
+      // (5) the arm check at spend time compares in the same form: an armed record whose checker subject
+      //     differs from the maker's only in padding is not armed.
+      const armedRec = (maker: string, checker: string): PendingOwnerAction =>
+        ({ id: "b691-armed", kind: "sources-attach", params: {}, routerExecuted: true, proposedBy: OWNER, proposedBySubject: maker, proposedByGroups: [], proposedAt: new Date().toISOString(), summary: "x", actionHash: "sha384:x", status: "approved", approverSubject: checker, approvedBy: OWNER2, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }) as unknown as PendingOwnerAction;
+      ok("[b691] an armed record whose maker and checker subjects differ only in padding is not armed", !isArmedOwnerAction(armedRec("sub-x ", "sub-x"), Date.now()));
+      ok("[b691] an armed record with two different subjects is armed", isArmedOwnerAction(armedRec("sub-x", "sub-y"), Date.now()));
+
+      // (6) B-692: a proposer whose subject the DO's normaliseSubject rejects is refused at propose, on both
+      //     propose sites, rather than stored with a null subject that leaves only the email floor.
+      const before = ownerActionKeyCount();
+      const badSubjects: [string, string][] = [["a control character", "sub-bad\u0001"], ["blank", "   "], ["over-long", "s".repeat(5000)]];
+      for (const [what, subject] of badSubjects) {
+        const badCaller = { method: "access" as const, email: OWNER, subject, groups: [] as string[] };
+        const refusedRecord = await sched.dobj.recordOwnerAction("dest-put", { label: "b692-bad", config: destConfig("b692-bad-bucket") }, "x", badCaller).then(() => false, (e: unknown) => /attributable identity/.test(String((e as Error).message)));
+        ok(`[b692] recordOwnerAction refuses a proposer whose subject is ${what}`, refusedRecord);
+        const refusedGate = await sched.dobj.checkOwnerActionGate({ kind: "update-apply", params: { v: "b692-bad" }, summary: "x" }, { ...badCaller, role: "owner" }).then(() => false, () => true);
+        ok(`[b692] gate-check refuses a proposer whose subject is ${what}`, refusedGate);
+      }
+      ok("[b692] none of the refused proposals left a pending record", ownerActionKeyCount() === before);
+
+      // (7) A padded proposer subject is stored trimmed on the gate-check path too, and a pending record stored
+      //     that way is listed to its own proposer.
+      const trimmedCaller: Caller = { ...ownerCaller(OWNER), subject: ` ${subjectOf(OWNER)}  ` };
+      const trimmedGc = await doFetch("/owner-actions/gate-check", trimmedCaller, { kind: "update-apply", params: { v: "b692-trim" }, summary: "b692 trim" });
+      const trimmedBody = (await trimmedGc.json()) as { gate: string; id?: string };
+      ok("[b692] a padded proposer subject is stored trimmed on the gate-check path", trimmedGc.status === 200 && trimmedBody.gate === "pending" && sched.storage.rawGet<PendingOwnerAction>(ownerActionKey(trimmedBody.id ?? ""))?.proposedBySubject === subjectOf(OWNER));
+      sched.storage.rawDelete(ownerActionKey(trimmedBody.id ?? ""));
     }
 
     // ===========================================================================================

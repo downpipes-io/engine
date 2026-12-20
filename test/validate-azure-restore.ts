@@ -15,8 +15,8 @@
 //   3. Every key the read leg asks for is a key the write leg stored under the same name, so the two legs
 //      cannot disagree about encoding.
 //   4. An object missing at the Azure destination fails the restore in the RIGHT class: a missing run-tree
-//      object as availability (which routes the 3-2-1 replica walk), a missing segment as integrity (which
-//      must never fall through to a replica).
+//      object as availability (which routes the 3-2-1 replica walk), a missing segment as segment-missing
+//      (availability too: a replica that holds the segment can serve the run).
 //   5. The optional diagnostic accessors the Azure client does not implement are tolerated by their callers
 //      rather than assumed present, and the one it DOES implement (destIo) answers.
 //   6. A metered build charges the slice budget for Azure requests, which is what makes the sliced seal and
@@ -42,7 +42,7 @@ import type { Env } from "../src/env.d.ts";
 import { buildArchive, type RecipientEntry, type Signer } from "../src/format/writer.ts";
 import { loadSigner } from "../src/keys-env.ts";
 import type { Meter } from "../src/meter.ts";
-import { REASON_INTEGRITY, REASON_OBJECT_MISSING } from "../src/restore-reasons.ts";
+import { REASON_OBJECT_MISSING, REASON_SEGMENT_MISSING } from "../src/restore-reasons.ts";
 import { multipartAbortFlag } from "../src/seal/runstate-helpers.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
 
@@ -352,10 +352,10 @@ async function roundTrip(fix: Fixture): Promise<MockAzure> {
 // What the 404-reads-as-absent behaviour actually decides is the REASON, and the reason decides the 3-2-1
 // walk. A missing run-tree object must classify as the availability reason REASON_OBJECT_MISSING, which
 // isReplicaFallbackReason routes to the next destination: that is the whole DR payoff. A missing content-
-// addressed segment of a present, signed run must classify as REASON_INTEGRITY, which is deliberately NOT in
-// the fallback set (INT-3: a completeness shortfall of a signed run is a tamper-equivalent signal and must
-// never be waved past to a replica). Under the broken 404 both collapse to integrity, so a run simply absent
-// from the primary would never reach its replica and the operator would be told the archive was corrupt.
+// addressed segment of a present, signed run, with no record altered, must classify as REASON_SEGMENT_MISSING,
+// which is in the fallback set too (a replica that holds the segment can serve the run; an altered record in
+// the same pass would keep the integrity reason instead). Under the broken 404 both collapse to integrity, so
+// a run simply absent from the primary would never reach its replica and the operator would be told the archive was corrupt.
 async function missingObjectFails(): Promise<void> {
   console.log("an object missing at the Azure destination fails the restore, in the class that decides the 3-2-1 walk:");
 
@@ -368,13 +368,14 @@ async function missingObjectFails(): Promise<void> {
   ok("...as the AVAILABILITY reason, which is what routes the 3-2-1 replica walk", treeCase.reason === REASON_OBJECT_MISSING, String(treeCase.reason));
   ok("...and wrote nothing to the sink", treeCase.putCount === 0, String(treeCase.putCount));
 
-  // A missing SEGMENT of a present, signed run: the completeness case, which must NEVER fall back.
+  // A missing SEGMENT of a present, signed run, with no record altered: the restore pass reads every record
+  // and reports that only segments are absent, which a replica holding them can remedy.
   const segCase = await restoreWithout((mock) => [...mock.blobs.keys()].find((k) => k.startsWith("seg/")) ?? "");
   ok("a missing content-addressed segment fails the restore", segCase.ok !== true, JSON.stringify(segCase));
-  // WOULD THIS PASS IF THE FEATURE WERE GONE? No. Remove the INT-3 seg/ arm in restore-open.ts's store
-  // closure and a gone segment reads as the plain availability reason, so this goes red and a
-  // tamper-equivalent signal starts falling through to a replica.
-  ok("...as the INTEGRITY reason, so a signed run's missing bytes never fall through to a replica", segCase.reason === REASON_INTEGRITY, String(segCase.reason));
+  // WOULD THIS PASS IF THE FEATURE WERE GONE? No. Remove the absent-segment brand in restore-open.ts's store
+  // closure and the pass reads an unbranded integrity failure, so this goes red and the run never reaches
+  // its replica.
+  ok("...as the SEGMENT-MISSING reason, so the replica walk can serve the run", segCase.reason === REASON_SEGMENT_MISSING, String(segCase.reason));
   ok("...and wrote nothing to the sink", segCase.putCount === 0, String(segCase.putCount));
 
   // WOULD THIS PASS IF THE FEATURE WERE GONE? No. It is the distinction itself: under a broken 404 both

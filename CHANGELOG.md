@@ -15,6 +15,51 @@ format major stays 0), specified normatively in the format specification of the
 `downpipe` reader repository, not an entry here. This changelog
 tracks the engine Worker, its scheduler Durable Object and the admin API.
 
+## [0.3.13] - 2026-12-21
+
+### Added
+
+- When a security alert cannot read its notification channels from the scheduler, the engine emails the alert to the addresses in `ALERT_FALLBACK_EMAIL_TO`. This needs that variable and engine email to be configured. At most 6 such emails are sent per 10 minutes per Worker isolate. An alert waits at most 5 seconds for each scheduler call. A scheduler that does not answer cannot hold the fallback email back. The email states that it was not sent to the configured channels. With the variable unset, no fallback email is sent.
+
+### Changed
+
+- Zone settings and zone WAF rulesets are captured in every run and checked by the verify step. A restore lists them as out of band, with guidance to replay them through the Cloudflare API from the verified snapshot. 58 surfaces write back in-console, including account rulesets.
+- A SCIM offboarding revoke of a member's sign-in factors applies without an approver for a non-Owner, even with Require Approver on, and is declined for an Owner. Every SCIM revoke, including a declined one and one that finds nothing live, writes an audit row naming the SCIM connector as the actor.
+- An owner action, a restore approval and a retention-prune approval cannot be approved by the person who requested it when the two sign-ins differ only in how the identity is written. The owner action stores the requester's subject with outer whitespace removed, and all three compare subjects and emails in the same canonical form as config changes, so a queued request is compared the same way.
+- A config change cannot be approved by the person who proposed it when the two sign-ins differ only in how the identity is written: a subject with outer whitespace, or an email in a different letter case or Unicode form. Both the subject and the email are compared in one canonical form, and a queued change is compared the same way.
+- The global notification rule that the first channel creates (when no rule exists) selects every event that can arrive at critical severity: `backup-failure`, `restore-test-fail`, `recovery-code-abuse`, `canary-dead`, `update-rollback-needed`, `posture-regression` and `run-at-risk-eviction`, plus `backup-stale`. Existing rules keep their event lists.
+- A recovery-code request that the per-source sign-in rate limit refuses raises a `recovery-code-abuse` alert. The alert is limited to one per minute across all sources.
+- A recovery-code request is refused when the sign-in rate limiter gives no verdict, and the engine attempts a recovery-code-abuse alert, at most one per minute per Worker isolate. The alert is delivered when the scheduler can resolve notification channels.
+- On a new install, the recovery-code key and the config-history key are each generated at random and are separate from the session key. An install that already holds these keys keeps them, and recovery codes and config history signed under the session key keep verifying.
+- A restore whose only problem is that some of a run's data files are missing from the destination reports "segment objects missing at this destination" and tries your other recorded destinations. A run with any altered record reports "integrity check failed", tries no other destination and writes nothing. A drill, a scheduled restore test, a verify and an attestation report "integrity check failed" for a run with missing data files.
+- `npm run deploy` checks that wrangler is signed in to Cloudflare first, and stops within seconds, naming `npx wrangler login`, when it is not. It states up front that the preflight that follows takes 5 to 12 minutes. A refusal from Cloudflare for an authentication error names its three causes (credentials, account, permission) and does not offer the binding-reset override. Wrangler's colour escape codes are removed from the text the deploy quotes.
+- `npm run deploy` stops with exit 2, before any key step, with no key or secret changed, when it cannot read the list of the engine's secrets or the answer is not a list. An unreadable list is never treated as an engine with no keys. The key generator refuses to write into a folder that already holds `identity.key`, `recovery-sheet.txt`, `recipient.pub` or `signer.pub`.
+- `npm run deploy` accepts `--admin-token` or `--owner-email=<address>` to answer the first-Owner question in the command. With no terminal, no flag and no piped answer, it stops at that step, names the two flags and makes no token; a re-run with a flag resumes there.
+- An update applied from the console requests the immediate Durable Object code update strategy when it sets one version to 100 percent, on promote and on rollback. The gradual ramp request sets no strategy.
+
+### Security
+
+- With Require Approver on, `POST /admin/signin-factors/revoke` and the delete of another member's passkey (`POST /admin/passkey/credentials/delete`) wait for a second approver. The request answers 202 with the change id. No passkey, recovery code or pending invite is removed and no session ends until another holder of `roles.write` approves it in the pending changes list. The approver is never the person who asked. Rejecting the request leaves the member's sign-in factors as they are, and so does any change to the configuration that is approved first. The pending change shows which member's sign-in factors go. With Require Approver off these calls apply at once.
+- A queued revoke of every sign-in factor is bound to the factors the member held when it was requested. If a passkey, recovery record or invite is added or removed before approval, the request is superseded and must be raised again.
+- An approved revoke or passkey delete raises the credential-change notification only when it removed something, the same as the direct call.
+- A member who deletes their own passkey is not queued.
+- With Require Approver on, `POST /admin/sessions/terminate-user` ends a member's sessions at once, writes an audit row and raises the credential-change notification. It is the emergency path.
+- With Require Approver on, `POST /admin/sessions/terminate-all` ends every session at once, writes an audit row and raises the credential-change notification. It is the emergency path.
+- With Require Approver on, deleting an Owner's passkey needs an Owner to approve it. If the account has one Owner, the request is refused and names the `ADMIN_TOKEN` break-glass route.
+- With Require Approver on, the bare `ADMIN_TOKEN` cannot propose or approve a change; it can switch Require Approver off.
+- A SCIM bearer token can remove the sign-in factors of a non-Owner member with no approver.
+- A change approval that answers with a body the engine cannot read as a change record is recorded as a site fault.
+
+### Dependencies
+
+- Vite 8.1.7 in the build tooling, set through an npm `overrides` entry, with semver 6.3.2 and 7.8.6.
+
+## [0.3.12] - 2026-11-13
+
+### Changed
+
+- The release page for a version opens as a draft and is published after the release channel serves that version's provenance files.
+
 ## [0.3.11] - 2026-11-09
 
 ### Added
@@ -25,7 +70,7 @@ tracks the engine Worker, its scheduler Durable Object and the admin API.
 
 - config backup does not include Cloudflare's retired legacy Registrar domain API or Magic Cloud Networking.
 
-## [0.3.10] - 2026-11-01
+## [0.3.10] - 2026-11-03
 
 ### Fixed
 
@@ -34,7 +79,7 @@ tracks the engine Worker, its scheduler Durable Object and the admin API.
 - A gradual ramp rolls back when the canary reads dead on the ramped version. It also rolls back when the canary sang before the ramp and does not sing after it.
 - A ramp completes when a verification that lands on the ramped version keeps it. A keep that lands elsewhere is inconclusive, and the ramp stays as it is.
 
-## [0.3.9] - 2026-10-25
+## [0.3.9] - 2026-10-26
 
 ### Changed
 
@@ -1232,7 +1277,8 @@ This release includes the 0.3.4 changes.
   with both halves of each hybrid mandatory and no downgrade path.
 - The admin API the console calls, authenticated in strict anti-downgrade
   precedence by a Cloudflare Access RS256 JWT, a first-party WebAuthn passkey
-  session, or the bootstrap-only `ADMIN_TOKEN` bearer.
+  session, or the `ADMIN_TOKEN` bearer, a standing credential with no expiry or use
+  count.
 - Capability-based RBAC over six built-in roles plus composable custom roles,
   enforced at the router and re-checked inside the Durable Object; dual-control
   restore bound to a recomputed plan hash, single-use and lazily expiring.
@@ -1250,6 +1296,8 @@ This release includes the 0.3.4 changes.
 - A native identity-provider bridge: OIDC, OAuth2 and a native SAML service
   provider across the supported providers.
 
+[0.3.13]: https://github.com/downpipes-io/engine/releases/tag/v0.3.13
+[0.3.12]: https://github.com/downpipes-io/engine/releases/tag/v0.3.12
 [0.3.11]: https://github.com/downpipes-io/engine/releases/tag/v0.3.11
 [0.3.10]: https://github.com/downpipes-io/engine/releases/tag/v0.3.10
 [0.3.9]: https://github.com/downpipes-io/engine/releases/tag/v0.3.9

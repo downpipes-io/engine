@@ -227,7 +227,14 @@ jobs:
         run: |
           set -euo pipefail
           cat > verify.md <<VERIFY
-          Attested release artefacts for the update channel. Verify locally: cosign verify-blob --bundle <file>.cosign-bundle <file>; slsa-verifier verify-artifact dist/engine-${VERSION}.mjs --provenance-path engine.intoto.jsonl --source-uri github.com/downpipes-io/engine. Each release also publishes this whole set at update.downpipes.io/provenance/${VERSION}/ so customers verify from the channel without GitHub access.
+          Attested release artefacts for the update channel. Verify them locally with cosign and slsa-verifier:
+
+          \`\`\`
+          cosign verify-blob --bundle engine-${VERSION}.mjs.cosign-bundle --certificate-identity-regexp '^https://github.com/downpipes-io/engine/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer https://token.actions.githubusercontent.com engine-${VERSION}.mjs
+          slsa-verifier verify-artifact engine-${VERSION}.mjs --provenance-path engine.intoto.jsonl --source-uri github.com/downpipes-io/engine
+          \`\`\`
+
+          The update channel that recommends this version also publishes engine.intoto.jsonl, engine-${VERSION}.mjs.cosign-bundle, engine.SHA256SUMS.txt with its cosign bundle, and engine.release-facts.json at update.downpipes.io/provenance/${VERSION}/, so customers verify from the channel without GitHub access.
           VERIFY
           # The release page shows the tagged CHANGELOG.md section for this version (release playbook,
           # section 7), with the verification instructions under it. A tag whose changelog has no section
@@ -252,7 +259,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # Created as a draft; published after update.downpipes.io/provenance/${VERSION}/ holds the same files.
           gh release create "$TAG" \
+            --draft \
             --repo "$GITHUB_REPOSITORY" \
             --title "engine $TAG" \
             --notes-file release-notes.md \

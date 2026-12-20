@@ -8,7 +8,7 @@
 
 import { TooSoonRefusal } from "../admin/approvals.ts";
 import { holdAuditMirror, releaseAuditMirror } from "../admin/audit-mirror.ts";
-import { baseMoved, CHANGE_PREFIX, CHANGE_WRITE_CAPABILITY, type ConfigChangeKind, canApproveChange, canRejectChange, changeContentHash, changeKey, configChangeParamsScrubbed, configChangeParamsSpent, isConfigChangeKind, type PendingChangeLine, type PendingConfigChange, scrubConfigChangeParams, viewConfigChange } from "../admin/change-control.ts";
+import { baseMoved, CHANGE_PREFIX, CHANGE_WRITE_CAPABILITY, type ConfigChangeKind, canApproveChange, canRejectChange, changeContentHash, changeKey, configChangeParamsScrubbed, configChangeParamsSpent, credentialChangeLine, isConfigChangeKind, type PendingChangeLine, type PendingConfigChange, removedAccessOf, scrubConfigChangeParams, viewConfigChange } from "../admin/change-control.ts";
 import { CONFIG_GENESIS_PREV_HASH, type ConfigSnapshot, diffConfig } from "../admin/config-history.ts";
 import type { AuthMethod, CustomRoleProposal, PendingRoleEntry, Role, RoleEntry } from "../admin/identity.ts";
 import { canRequireDualControl, DUAL_CONTROL_ENABLE_REFUSAL, RESTORE_DUAL_CONTROL_ENABLE_REFUSAL, strandRefusal, wouldStrandDualControl } from "../admin/owner-floor.ts";
@@ -17,6 +17,7 @@ import { retentionWidensPrune } from "./destinations.ts";
 import { IF_MATCH_REV_KEY, readPrecondition } from "./downpipe-precondition.ts";
 import { classifyGovernanceOutcome, recordGovernanceFault, recordGovernanceRefusal, recordStorageAnomaly } from "./sched-fault-ledger.ts";
 import { AuthError, type MutationCaller, type SchedulerDOCtor } from "./scheduler-do-base.ts";
+import { passkeyTargetOwner, signInFactorFingerprint } from "./scheduler-do-signin-factors.ts";
 import { newULID, nowMillisISO } from "./scheduler-helpers.ts";
 import type { DownpipeState } from "./types.ts";
 import { noteSiteFault } from "../admin/site-faults.ts";
@@ -164,7 +165,7 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // (re-resolved live). The switch is exhaustive over the closed ConfigChangeKind; an unknown kind throws
     // (a tampered stored kind cannot reach a write). It returns the method's own result.
     //
-    // THE PER-METHOD CAPABILITY RE-CHECK IS NOT UNIVERSAL. Fifteen kinds re-check the caller's live authority
+    // THE PER-METHOD CAPABILITY RE-CHECK IS NOT UNIVERSAL. Seventeen kinds re-check the caller's live authority
     // inside the method they dispatch to (requireCapabilityResolved on the people/access-policy writes;
     // requireNotifyConfig, requirePostureRiskAccept and requireCapability on the notify, posture and expiry
     // writes). THREE DO NOT. downpipe-upsert reaches addDownpipe, which asks only for NARROWER capabilities
@@ -230,6 +231,13 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
           return this.setCoverageInventory(params, caller);
         case "cf-config-mode-set":
           return this.setCfConfigMode(params as { id?: unknown; mode?: unknown });
+        // The Owner-floor, two-Owner, self-revoke and escalation guards all live in revokeSignInFactors, so
+        // they run at propose time (dry run) and again at approve time against the tables as they are then.
+        case "signin-factors-revoke":
+          return this.revokeSignInFactors(params as { email?: unknown }, caller);
+        // Same shape: revokePasskeyCredential holds the capability, Owner-escalation and last-passkey guards.
+        case "passkey-credential-delete":
+          return this.revokePasskeyCredential(params as { credentialId?: string }, caller);
         default: {
           // Exhaustiveness: ConfigChangeKind is closed, so this is unreachable for a valid kind; a tampered
           // stored kind that slipped past isConfigChangeKind would land here and fail closed (no write).
@@ -527,13 +535,12 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       // approve by the same recompute that catches a params tamper. An attributable proposer always carries a
       // subject (a subjectless caller is the bare-token break-glass, refused above), so this is non-null on
       // any queued record.
-      const proposedBySubject = caller ? caller.subject : null;
-      // The proposer's propose-time groups are bound into the hash alongside their email + subject, so a
-      // stored-record tamper of the actor identity (swapping in a more privileged proposer the apply would
-      // re-resolve authority from) is caught at approve by the same recompute that catches a params tamper.
+      const proposedBySubject = caller ? this.normaliseSubject(caller.subject) : null; // the form authority keys on, so maker and checker compare like for like
+      // The proposer's propose-time groups are bound into the hash with their email + subject (a tamper is caught at approve).
       const proposedByGroups = caller ? caller.groups : [];
       const current = await this.gatherConfigSnapshot();
       const diff: PendingChangeLine[] = diffConfig(current, wouldBe).map((c) => ({ kind: c.kind, area: c.area, text: c.text }));
+      const credLine = credentialChangeLine(kind, params, kind === "passkey-credential-delete" ? (await this.getPasskeyCred(String((params as { credentialId?: unknown } | null)?.credentialId ?? "")))?.email : undefined); if (credLine !== null) diff.push(credLine);
       const base = await this.headVersionRef();
       const contentHash = await changeContentHash(kind, params, proposedBy, proposedBySubject, proposedByGroups, base.id, base.hash);
       const now = Date.now();
@@ -565,6 +572,7 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         diff,
         contentHash,
         status: "pending",
+        ...(kind === "signin-factors-revoke" ? { factorFingerprint: await signInFactorFingerprint(this.state.storage, (params as { email?: unknown } | null)?.email) } : {}),
       };
       await this.state.storage.put(changeKey(id), record);
       await this.appendAudit({
@@ -636,6 +644,8 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       if ((await this.removesCurrentOwner(record.kind, record.params)) && approver.role !== "owner") {
         throw new Error("cannot approve: only an Owner may approve a change that removes the Owner role");
       }
+      // Removing an Owner's passkey needs an Owner checker for the same reason; with one Owner left the refusal names break-glass.
+      const pkTgt = record.kind === "passkey-credential-delete" ? await passkeyTargetOwner(this, (record.params as { credentialId?: unknown } | null)?.credentialId) : null; if (pkTgt?.targetIsOwner && approver.role !== "owner") throw new Error(`cannot approve: only an Owner may approve the removal of an Owner's passkey${pkTgt.owners < 2 ? ", and the account has one Owner. The ADMIN_TOKEN break-glass can switch Require Approver off, delete the passkey, and switch it on again" : ""}`);
       // A change that widens the scheduled retention prune needs the checker the attended prune route needs: a
       // holder of restore.approve. Where nobody but the proposer holds it, downpipe.write still approves, so a
       // change queued by requireConfigApproval in such an estate is not stranded.
@@ -726,7 +736,8 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
           return { ok: false, error: new Error("the change record failed its integrity check and cannot be applied") };
         }
         const liveHead = await this.headVersionRef();
-        if (baseMoved(fresh, liveHead.id, liveHead.hash)) {
+        const factorsMoved = typeof fresh.factorFingerprint === "string" && fresh.factorFingerprint !== (await signInFactorFingerprint(this.state.storage, (fresh.params as { email?: unknown } | null)?.email));
+        if (baseMoved(fresh, liveHead.id, liveHead.hash) || factorsMoved) {
           // The approved change is superseded because the config head moved under the approver. From the
           // console this reads as "my approved change refuses to apply", which is exactly the ticket.
           await recordGovernanceRefusal(this.state.storage, "change-apply", "base-moved");
@@ -745,7 +756,7 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
             outcome: "success",
             target: { kind: "configchange", id: fresh.id, changeKind: fresh.kind },
           });
-          return { ok: false, error: new Error("the configuration changed since this change was proposed; it is superseded, please raise it again") };
+          return { ok: false, error: new Error(factorsMoved ? "the member's sign-in factors changed since this change was proposed; it is superseded, please raise it again" : "the configuration changed since this change was proposed; it is superseded, please raise it again") };
         }
         // APPLY via the SINGLE validated path, AS THE PROPOSER. The replay caller carries the proposer's email,
         // their STABLE SUBJECT, and their PROPOSE-TIME groups; the DO mutation methods then RE-RESOLVE the
@@ -792,7 +803,7 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         };
         const proposerAuthority = await this.roleForCaller(replayCaller);
         // THE APPLY-TIME MAKER FLOOR sits here rather than in the dispatched methods because for three of the
-        // eighteen kinds there is no method to put it in. Fifteen kinds re-check the caller's live authority
+        // twenty kinds there is no method to put it in. Seventeen kinds re-check the caller's live authority
         // inside the method they dispatch to: setRole and its people/access-policy siblings call
         // requireCapabilityResolved, and the notify/posture/expiry writes call requireNotifyConfig /
         // requirePostureRiskAccept / requireCapability, all reading the LIVE-resolved authority this line just
@@ -829,8 +840,9 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         // not escape blockConcurrencyWhile and reset the DO. Sentinel it (nothing below runs: no snapshot, no
         // status flip, no approve audit) and re-throw OUTSIDE the guard. An UNEXPECTED fault from the post-apply
         // commit (snapshot/put/audit below) still propagates uncaught.
+        let applied: unknown;
         try {
-          await this.applyConfigMutation(fresh.kind, fresh.params, {
+          applied = await this.applyConfigMutation(fresh.kind, fresh.params, {
             ...replayCaller,
             role: proposerAuthority.role,
             ...(proposerAuthority.capabilities !== undefined ? { capabilities: proposerAuthority.capabilities } : {}),
@@ -839,6 +851,7 @@ export function ChangeControlMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
           return { ok: false, error: e instanceof Error ? e : new Error(String(e)) };
         }
         await this.autoSnapshotConfig(fresh.proposedBy);
+        const removed = removedAccessOf(fresh.kind, applied); if (removed !== undefined) fresh.removedAccess = removed; // the router alerts only when something was removed
         fresh.status = "applied";
         fresh.approvedBy = checker!;
         fresh.approvedAt = nowMillisISO();

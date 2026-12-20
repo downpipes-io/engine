@@ -27,7 +27,7 @@
 //   GET    /accounts/{a}/workers/scripts/{name}/deployments        -> list deployments (newest first)
 //   GET    /accounts/{a}/workers/scripts/{name}/settings           -> result.bindings (+ compat fields)
 //   POST   /accounts/{a}/workers/scripts/{name}/versions           -> multipart: metadata + module(s)
-//   POST   /accounts/{a}/workers/scripts/{name}/deployments        -> {strategy, versions:[{version_id,percentage}]}
+//   POST   /accounts/{a}/workers/scripts/{name}/deployments        -> {strategy, versions:[{version_id,percentage}], code_update_strategy (100% only)}
 //   GET    /accounts/{a}/workers/workers/{name}/versions/{id}?include=modules -> result.modules[].content_base64
 
 import type { ArtefactMeta, DeployDriver, LiveVersionShare } from "./update-apply.ts";
@@ -369,6 +369,12 @@ export function makeCfDeployDriver(opts: {
     // COLLAPSES any prior gradual split back to a single version (deploying at 100% supersedes a ramp).
     // Cloudflare deploys are atomic, so a failed deploy leaves the prior deployment live (a clean no-op the
     // pipeline reports as such). The opt-in gradual rollout uses rampVersion below; the default apply uses this.
+    // The request asks for the immediate Durable Object code update strategy: code_update_strategy belongs to the
+    // deployment, so it is sent on every deployment. Cloudflare documents the field on the create-deployment call
+    // (https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/deployments/methods/create/)
+    // and the setting at https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/
+    // Immediate takes no max_delay. A rejection of the field is an ordinary deployment failure: it throws below,
+    // the request is never repeated without the field, and the previously-live deployment is unchanged.
     async deployVersion(versionId: string): Promise<void> {
       const url = `${CF_API}/accounts/${A}/workers/scripts/${S}/deployments`;
       const resp = await fetchImpl(url, {
@@ -378,6 +384,7 @@ export function makeCfDeployDriver(opts: {
         body: JSON.stringify({
           strategy: "percentage",
           versions: [{ version_id: versionId, percentage: 100 }],
+          code_update_strategy: { mode: "immediate" },
         }),
       });
       const body = (await readJsonOrNull(resp)) as {
@@ -386,7 +393,7 @@ export function makeCfDeployDriver(opts: {
       } | null;
       if (!resp.ok || body?.success !== true) {
         const { why, codes } = cfErr(body, resp.status);
-        throw new DeployRefusal(`could not make version ${versionId} the live deployment (Cloudflare: ${why}); the previously-live version is still serving (Cloudflare deploys are atomic, so nothing was half-applied). The token needs Workers Scripts: Edit on account ${accountId}.`, codes);
+        throw new DeployRefusal(`could not make version ${versionId} the live deployment (Cloudflare: ${why}); the previously-live version is still serving (Cloudflare deploys are atomic, so nothing was half-applied). The request asked for the immediate Durable Object code update strategy. The token needs Workers Scripts: Edit on account ${accountId}.`, codes);
       }
     },
 
@@ -397,7 +404,9 @@ export function makeCfDeployDriver(opts: {
     // ramp serves the new version to a FRACTION OF REAL TRAFFIC. The orchestration only calls this on the
     // explicit opt-in ramp path; the default apply uses deployVersion (atomic 100%). Promoting the ramp to
     // 100% afterwards, and rolling it back, both use deployVersion. Cloudflare deploys are atomic, so a failed
-    // ramp leaves the prior version at 100% (a clean no-op). The percentage is bounded by the caller
+    // ramp leaves the prior version at 100% (a clean no-op). The ramp request sets no code_update_strategy:
+    // the ramp is a canary on a fraction of traffic, and the immediate strategy is asked for only where one
+    // version is set to 100%. The percentage is bounded by the caller
     // (rampPercentageValid: 1..99); this is defence in depth.
     async rampVersion(newVersionId: string, priorVersionId: string, percentage: number): Promise<void> {
       if (!Number.isInteger(percentage) || percentage < 1 || percentage > 99) {

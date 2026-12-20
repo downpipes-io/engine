@@ -10,7 +10,7 @@ import { deliverResolvedPush, fetchPushConfig } from "../cron/siem-push-pass.ts"
 import { addressingRejected, STORAGE_CLASSES, validateStorageClass } from "../dest/factory-validators.ts";
 import { buildSyntheticPushEvent } from "../cron/siem-push-shape.ts";
 import { canonicaliseBareHost, isAllowedWebhookUrl, isInternalSinkHost } from "../notify.ts";
-import { PUSH_EGRESS_REFUSAL, pushTargetAllowed, readEgressAllowlist } from "../notify/push-egress.ts";
+import { isPlainSyslogHost, PUSH_EGRESS_REFUSAL, pushTargetAllowed, readEgressAllowlist } from "../notify/push-egress.ts";
 import { isForbiddenPushHeaderName, isValidPushHeaderValue, isValidPushVendor, PUSH_FORMAT_SET, PUSH_FORMATS, pushSinkFormatError } from "../sched/scheduler-do-limits.ts";
 import { loadConfigWrapKey, maybeWrapConfigSecret, PUSH_S3_SECRET_AAD, PUSH_SECRET_AAD, type WrappedSecret } from "./config-secret.ts";
 import { recordAdminRefusal } from "./diag-admin.ts";
@@ -151,7 +151,7 @@ function validatePushSetShape(egressAllowlist: readonly string[], body: {
     if (sl === null || typeof sl !== "object" || Array.isArray(sl)) return { ok: false, response: jsonError("push destination syslog target is required for the syslog-tls sink", 400) };
     const o = sl as Record<string, unknown>;
     const host = typeof o.host === "string" ? o.host.trim() : "";
-    if (host === "") return { ok: false, response: jsonError("push destination syslog target needs a host", 400) };
+    if (host === "") return { ok: false, response: jsonError("push destination syslog target needs a host", 400) }; if (!isPlainSyslogHost(host)) return { ok: false, response: jsonError("push destination syslog host must be a plain host name or IP address, with no port, path or credentials (the port is its own field)", 400) }; // A host with a '#', ':', '/', '?', '@' or a space in it names one host to the allowlist match and another to the socket.
     // SSRF screen at the config boundary. The s3 sink's endpoint goes through isAllowedWebhookUrl above and
     // the http sink's through the same call below, both of which screen the host. The host here is a bare
     // hostname, not a URL, so the classifier is called directly on it (isAllowedWebhookUrl would reject a

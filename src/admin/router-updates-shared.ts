@@ -13,6 +13,61 @@ import { recordUpdateFault } from "./diag-admin.ts";
 import { checkChannelFreshness, type FreshnessState } from "./update-freshness.ts";
 import type { RecommendedArtefact, UpdateStatus } from "./updates.ts";
 
+// ACCOUNT_UNMARKED_DEPLOY_COPY is the refusal the settle, ramp-settle and rollback routes return when the
+// engine's own Cloudflare account is not marked. Each of those routes deploys into that account, so the
+// sentence names the one place the operator can fix it, the same remedy the apply route already gives.
+export const ACCOUNT_UNMARKED_DEPLOY_COPY = "the engine's own Cloudflare account is not marked yet; choose it under Sources first (this action deploys into that account), then try again";
+
+// ROLLBACK_EXPECT_MAX is the longest expectToVersion a rollback request may carry. A recorded version id is
+// far shorter; the bound keeps an operator-supplied string out of the refusal text at any size.
+const ROLLBACK_EXPECT_MAX = 128;
+
+// RELEASE_RE is the shape of a release version the console can show an operator (0.3.11, 0.4.0-rc.1).
+const RELEASE_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]{1,64})?$/;
+
+// releaseOfVersion names a rollback target the way an operator knows it. The target is a Cloudflare version
+// id, which means nothing to an operator, so the rollback plan looks up the release that id was applied as:
+// the newest applied outcome in the update history whose toVersion is that id. Undefined when no apply from
+// here deployed it (an install-time version, or a history that has rolled past it); the console then names
+// the target without a release and never shows the id.
+/** The update-outcome ring entries releaseOfVersion reads (the fields it needs, nothing more). */
+export type UpdateHistoryEntries = Array<{ component?: string; outcome?: string; toVersion?: string; recommendedVersion?: string }>;
+export function releaseOfVersion(rec: { history?: UpdateHistoryEntries | undefined }, component: "engine" | "console", versionId: string): string | undefined {
+  const history = Array.isArray(rec.history) ? rec.history : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const h = history[i];
+    if (h === undefined || h.toVersion !== versionId) continue;
+    if ((h.component ?? "engine") !== component) continue;
+    if (h.outcome !== "applied" && h.outcome !== "applied-unconfirmed") continue;
+    return typeof h.recommendedVersion === "string" && RELEASE_RE.test(h.recommendedVersion) ? h.recommendedVersion : undefined;
+  }
+  return undefined;
+}
+
+// staleRollbackTarget is the rollback route's stale-target guard. The console reads the rollback plan (a
+// token-free dry run), shows the operator the version it will put back, and sends that version back as
+// expectToVersion with the confirmed request. If the recorded known-good has moved between the confirm and
+// the request (another apply, settle or rollback landed in between), the route refuses before any token is
+// read, rather than deploy a version the operator never saw. Absent expectToVersion keeps the request
+// unconditional, so every older client behaves as before.
+//
+// @returns null when the request may proceed; otherwise the refusal (400 for a malformed value, 409 when
+//   the confirmed version is not the target).
+export function staleRollbackTarget(expect: unknown, target: string): { status: 400 | 409; error: string } | null {
+  if (expect === undefined || expect === null) return null;
+  if (typeof expect !== "string" || expect.trim() === "" || expect.length > ROLLBACK_EXPECT_MAX) {
+    return { status: 400, error: "expectToVersion must be the version id the rollback plan named" };
+  }
+  if (expect.trim() === target) return null;
+  // The sentence names no version id: the console never shows one, so it would not match what the operator saw.
+  return {
+    status: 409,
+    error: target === ""
+      ? "the version you confirmed is not the recorded rollback target, and no rollback target is recorded; nothing was changed."
+      : "the recorded rollback target is not the version you confirmed; nothing was changed. Open the rollback again to see the version it puts back now, and confirm that.",
+  };
+}
+
 // recordChannelFault writes the update-fault ring's CHANNEL row for an on-demand consult (GET /admin/updates)
 // that could not verify, the same {component: channel, step, cause, httpStatus} row the apply path writes, so
 // a pack taken after "I pressed Check for updates and it failed" names the failure. Nothing is written for an

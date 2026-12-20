@@ -78,7 +78,7 @@ export interface OrgPolicy {
   attendedCadenceDays?: number;
   // breakGlassTokenRetired: set true by the OWNER-ONLY POST /admin/policy/retire-break-glass-token. When
   // true the engine REFUSES the ADMIN_TOKEN bearer fallback exactly as if ADMIN_TOKEN_DISABLED were set, so
-  // the operator can dispose of the bootstrap token, valid until it is disabled or retired in-app with no redeploy. It is ONE-WAY FROM THE
+  // the operator can dispose of the bootstrap token, valid until it is disabled or retired, in-app with no redeploy. It is ONE-WAY FROM THE
   // APP: a retired token can never un-retire itself (the retire endpoint resolves to owner, and a retired
   // token no longer resolves to owner); only a passkey/Access Owner can flip it back, or a redeploy that
   // resets the DO (the flag lives in the DO, not in env). OPTIONAL: absent reads the default false

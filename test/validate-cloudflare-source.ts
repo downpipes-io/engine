@@ -6,7 +6,7 @@
 // Run: node test/validate-cloudflare-source.ts.
 
 import { CloudflareConfigSource } from "../src/sources/cloudflare-config.ts";
-import { CF_CONFIG_SURFACES, CF_CONFIG_COVERAGE_ID, CF_CONFIG_IDENTITY_ID, surfaceById, makeCfApi, type CfConfigSurface } from "../src/sources/cf-config-surfaces.ts";
+import { CF_CONFIG_SURFACES, CF_CONFIG_COVERAGE_ID, CF_CONFIG_IDENTITY_ID, makeCfApi, type CfConfigSurface } from "../src/sources/cf-config-surfaces.ts";
 import type { Selector, SourceRecord, CrawlEvent } from "../src/sources/types.ts";
 import { isResumable } from "../src/sources/types.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -126,45 +126,6 @@ console.log("-- EVERY surface failing throws loudly (a broken token, not a per-s
   let threw = "";
   try { await collect(src.crawl(ALL)); } catch (e) { threw = (e as Error).message; }
   ok("all surfaces failing throws (never a silent all-unavailable 'success')", /every Cloudflare config surface failed/.test(threw));
-}
-
-console.log("-- zone-settings DIFF-driven restore: only changed editable settings, fail-open per item --");
-{
-  // Live now: always_online=on, ssl=full, ciphers=["A"]. Snapshot: always_online=off (changed),
-  // ssl=full (same -> not touched), ciphers=["B"] (changed but the API rejects -> skipped),
-  // min_tls_version (editable:false -> ignored).
-  const current = [
-    { id: "always_online", value: "on", editable: true },
-    { id: "ssl", value: "full", editable: true },
-    { id: "ciphers", value: ["A"], editable: true },
-  ];
-  const snapshot = [
-    { id: "always_online", value: "off", editable: true },
-    { id: "ssl", value: "full", editable: true },
-    { id: "ciphers", value: ["B"], editable: true },
-    { id: "min_tls_version", value: "1.2", editable: false },
-  ];
-  const writes: Array<{ path: string; body: unknown }> = [];
-  const stub = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const method = init?.method ?? "GET";
-    if (method === "GET" && /\/settings$/.test(url)) return new Response(JSON.stringify({ success: true, result: current }), { status: 200 });
-    if (/\/settings\/ciphers$/.test(url)) return new Response(JSON.stringify({ success: false, errors: [{ message: "ACM required" }] }), { status: 400 });
-    writes.push({ path: url, body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify({ success: true, result: {} }), { status: 200 });
-  }) as typeof fetch;
-  const zs = surfaceById("zone-settings")!;
-  const ids = { accountId: "a", zoneId: "z" };
-  const api = makeCfApi("tok", stub);
-  const preview = await zs.write!(api, ids, snapshot, { dryRun: true });
-  ok("diff lists only the changed editable settings", preview.changes.length === 2 && preview.changes.some((c) => c.path === "always_online") && preview.changes.some((c) => c.path === "ciphers"));
-  ok("a dry-run diff writes nothing", writes.length === 0);
-  const alwaysOnline = preview.changes.find((c) => c.path === "always_online");
-  ok("the diff shows current -> snapshot (from/to)", alwaysOnline?.from === '"on"' && alwaysOnline?.to === '"off"');
-  const applied = await zs.write!(api, ids, snapshot, { dryRun: false });
-  ok("apply writes only changed settings, individually", writes.length === 1 && /\/settings\/always_online$/.test(writes[0]!.path));
-  ok("a setting the API rejects is skipped, not fatal", applied.applied === 1 && applied.skipped.length === 1 && applied.skipped[0]!.path === "ciphers");
-  ok("the unchanged setting (ssl) is never written", !writes.some((w) => /\/settings\/ssl$/.test(w.path)));
 }
 
 console.log("-- a refusal spelled `error` instead of `message` must still carry its reason --");

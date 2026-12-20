@@ -201,6 +201,46 @@ async function main(): Promise<void> {
       ok("otlp: a stored endpoint that does not parse is refused with egress-not-allowlisted", osent.ok === false && osent.reason === "egress-not-allowlisted");
       ok("otlp: no request was made for the unparseable endpoint", calls.length === 0);
     }
+    console.log("\nSYSLOG host shape (the allowlist judges the host the socket dials)\n");
+    {
+      const WILD = "*.corp.example.com";
+      const GOOD = "siem.corp.example.com";
+      // Hosts whose RAW string ends in the listed suffix but whose parsed host is another name, or that carry
+      // more than a host: none may save, none may send, whatever the allowlist says.
+      const SMUGGLED = [
+        "evil.com#.corp.example.com",
+        "evil.com:1.corp.example.com",
+        "evil.com/.corp.example.com",
+        "evil.com?.corp.example.com",
+        "evil.com@x.corp.example.com",
+        "evil.com .corp.example.com",
+        "siem.corp.example.com:6514",
+        "::1.corp.example.com",
+      ];
+      const limited = makeStack();
+      ok("syslog shape: allowlist set to the wildcard", (await setList(limited.env, [WILD])).status === 200);
+      ok("syslog shape: CONTROL, a plain host under the wildcard saves", (await call(limited.env, "/admin/push", syslogBody(GOOD))).status < 400);
+      ok("syslog shape: CONTROL, an upper-case plain host under the wildcard saves", (await call(makeStack().env, "/admin/push", syslogBody("SIEM.Corp.Example.com"))).status < 400);
+      ok("syslog shape: CONTROL, a bracketed IPv6 literal saves with no list", (await call(makeStack().env, "/admin/push", syslogBody("[2001:db8::5]"))).status < 400);
+      const meta = { afterSeq: 0, nextAfterSeq: 0, headSeq: 0, headHash: "" };
+      for (const host of SMUGGLED) {
+        const saved = await call(limited.env, "/admin/push", syslogBody(host));
+        ok(`syslog shape: save refuses ${JSON.stringify(host)} under ${WILD} (status ${saved.status})`, saved.status === 400);
+        const open = await call(makeStack().env, "/admin/push", syslogBody(host));
+        ok(`syslog shape: save refuses ${JSON.stringify(host)} with no list (status ${open.status})`, open.status === 400);
+        ok(`syslog shape: pushTargetAllowed refuses ${JSON.stringify(host)} as a host`, !pushTargetAllowed(host, "host", [WILD]) && !pushTargetAllowed(host, "host", undefined));
+        const s = makeStack();
+        ok(`syslog shape: a good destination saved for the send case of ${JSON.stringify(host)}`, (await call(s.env, "/admin/push", syslogBody(GOOD))).status < 400);
+        const cfg = await fetchPushConfig(s.stub as never, undefined);
+        calls.length = 0;
+        const sent = await deliverResolvedPush({ ...cfg!, syslog: { host, port: 6514 }, egressAllowlist: [WILD] }, [buildSyntheticPushEvent()], meta);
+        ok(`syslog shape: send refuses a stored ${JSON.stringify(host)} with egress-not-allowlisted (reason ${String(sent.reason)})`, sent.ok === false && sent.reason === "egress-not-allowlisted");
+        const sentOpen = await deliverResolvedPush({ ...cfg!, syslog: { host, port: 6514 }, egressAllowlist: [] }, [buildSyntheticPushEvent()], meta);
+        ok(`syslog shape: send refuses a stored ${JSON.stringify(host)} even with no list (reason ${String(sentOpen.reason)})`, sentOpen.ok === false && sentOpen.reason === "egress-not-allowlisted");
+      }
+      ok("syslog shape: CONTROL, pushTargetAllowed passes the plain host under the wildcard", pushTargetAllowed(GOOD, "host", [WILD]));
+      ok("syslog shape: CONTROL, pushTargetAllowed still refuses a plain host outside the wildcard", !pushTargetAllowed("evil.com", "host", [WILD]));
+    }
   } finally {
     globalThis.fetch = realFetch;
   }

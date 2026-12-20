@@ -207,6 +207,10 @@ crons = ["*/15 * * * *"]
 # [vars] (append): EMAIL_FROM = "alerts@your-custom-domain.example"
 # [vars] (append): INVITE_EMAIL_FROM = "invites@your-custom-domain.example"
 # CONSOLE_ORIGIN supplies the sign-in link the invite points at.
+# ALERT_FALLBACK_EMAIL_TO (optional, off when unset): comma-separated custom-domain addresses a
+# security alert is emailed to straight from the Worker when it cannot read its notification
+# channels from the scheduler. Needs the EMAIL binding and EMAIL_FROM. At most 6 emails per
+# 10 minutes per Worker isolate. Set per deployment: ALERT_FALLBACK_EMAIL_TO = "oncall@your-custom-domain.example"
 
 # THE ARCHIVE DESTINATION. Where your backups are written.
 #

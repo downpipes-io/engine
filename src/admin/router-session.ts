@@ -43,7 +43,7 @@ function fireInBackground(runtime: AdminRuntime | undefined, task: Promise<unkno
 
 export async function resolveCaller(
   scheduler: DurableObjectStub,
-  verdict: { ok: true; method: AuthMethod; email: string | null; subject?: string; authIat?: number; groups?: string[]; identityProvider?: string; connId?: string },
+  verdict: { ok: true; method: AuthMethod; email: string | null; subject?: string; authIat?: number; groups?: string[]; identityProvider?: string; connId?: string; viaCookie?: true },
   sourceIp: string | null = null,
 ): Promise<{ caller: Caller; isOnlyOwner: boolean; roleSource: RoleSource; customRole?: CustomRole }> {
   // Canonicalise the verified identity ONCE here, at the trust boundary, so EVERY downstream
@@ -58,7 +58,7 @@ export async function resolveCaller(
   // token break-glass carries no IdP identity, so no groups and no identity provider, and its basis is
   // owner-token. A passkey caller is email-bearing and is resolved below exactly like Access.
   if (verdict.method === "token") {
-    return { caller: { method: "token", email: null, subject: null, role: "owner", groups: [] }, isOnlyOwner: false, roleSource: "owner-token" };
+    return { caller: { method: "token", email: null, subject: null, role: "owner", groups: [], ...(verdict.viaCookie === true ? { viaCookie: true as const } : {}) }, isOnlyOwner: false, roleSource: "owner-token" };
   }
   // The email-bearing method (Access or passkey) carried on the verdict; preserved on the caller so the
   // forwarded header attributes the correct method and the CSRF guard can recognise a passkey caller. Both

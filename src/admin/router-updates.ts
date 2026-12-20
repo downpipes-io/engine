@@ -26,7 +26,7 @@ import { enumerateBoundSources, fetchArtefactBytesDetailed, resolveEngineAccount
 import { executeConsoleApply, handleComponentApply, type QueuedConsole, recordConsoleQueueResolution, resolveConsoleComponent } from "./router-updates-components.ts";
 import { handleRampSettle, handleRampStart } from "./router-updates-ramp.ts";
 import { handleStandaloneRollback } from "./router-updates-rollback.ts";
-import { freshnessRefusal, recordChannelFault, noteUpdateAttempt, noteUpdateDegradations, noteUpdateGuardRefusal, pendingUpdateRefusal, readUpdateFloor } from "./router-updates-shared.ts";
+import { ACCOUNT_UNMARKED_DEPLOY_COPY, freshnessRefusal, recordChannelFault, noteUpdateAttempt, noteUpdateDegradations, noteUpdateGuardRefusal, pendingUpdateRefusal, readUpdateFloor } from "./router-updates-shared.ts";
 import { decideKeep, type HealthGate, liveSingleVersion, planAndPromote, type SafeApplyInput, settleAfterPromote } from "./update-apply.ts";
 import { DESTINATION_GATE_REASON, destinationConfigured, makeHealthGate, probeSettleVerdict } from "./update-gate.ts";
 // HARNESS-ONLY test-fault injection (owner-gated engine test-fault-hook). Every helper is a no-op unless
@@ -768,7 +768,7 @@ export async function handleUpdates(ctx: RouterCtx): Promise<Response | null> {
         if (accountId === null) {
           await noteUpdateGuardRefusal(scheduler, caller, sourceIp, "account-unmarked");
           await noteUpdateAttempt(scheduler, "settle-refused");
-          return jsonError("the engine's own Cloudflare account is not marked", 400);
+          return jsonError(ACCOUNT_UNMARKED_DEPLOY_COPY, 400);
         }
         const scriptName = typeof env.WORKER_NAME === "string" && env.WORKER_NAME.trim() !== "" ? env.WORKER_NAME.trim() : "downpipe-engine";
         // HARNESS-ONLY: wrap the deploy driver so the AUTO-ROLLBACK deployVersion THROWS (the compound

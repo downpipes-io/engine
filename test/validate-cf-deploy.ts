@@ -7,6 +7,7 @@
 
 import { makeCfDeployDriver } from "../src/admin/cf-deploy.ts";
 import { readBackUploaded } from "../src/admin/update-apply.ts";
+import { DeployRefusal } from "../src/admin/update-types.ts";
 import { hexEncode, utf8 } from "../src/crypto/bytes.ts";
 import { sha384 } from "../src/crypto/primitives.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -65,6 +66,7 @@ interface DeploymentVersionSlice {
 interface DeploymentsBody {
   strategy: string;
   versions: DeploymentVersionSlice[];
+  code_update_strategy?: { mode?: string; max_delay?: number };
 }
 
 // settingsResponse is what GET /settings returns for the engine (bindings + compat fields).
@@ -313,6 +315,9 @@ console.log("-- deployVersion: POSTs a 100% deployment of the given id (promote)
   ok("the body is a percentage strategy", body?.strategy === "percentage");
   ok("the body deploys the given version id at 100%", Array.isArray(body?.versions) && body!.versions.length === 1 && body!.versions[0]!.version_id === "v-new" && body!.versions[0]!.percentage === 100);
   ok("the request is application/json", /application\/json/.test(sentCT));
+  ok("the body requests the immediate Durable Object code update strategy", body?.code_update_strategy?.mode === "immediate");
+  ok("the strategy carries no max_delay (immediate with max_delay is an error in the API)", body?.code_update_strategy !== undefined && !("max_delay" in body.code_update_strategy));
+  ok("the strategy object holds only mode", body?.code_update_strategy !== undefined && Object.keys(body.code_update_strategy).join(",") === "mode");
 }
 
 console.log("-- deployVersion: SAME call performs the rollback (deploys the prior id) --");
@@ -332,6 +337,7 @@ console.log("-- deployVersion: SAME call performs the rollback (deploys the prio
   await driver.deployVersion("v-old");
   const body = sentBody as DeploymentsBody | null;
   ok("rollback deploys the recorded prior version id at 100% via the same method", body?.versions?.[0]?.version_id === "v-old" && body.versions[0]!.percentage === 100 && body.strategy === "percentage");
+  ok("rollback requests the immediate code update strategy too", body?.code_update_strategy?.mode === "immediate");
 }
 
 console.log("-- deployVersion: a CF error becomes a cfErr message; the prior version stays live --");
@@ -356,6 +362,26 @@ console.log("-- deployVersion: a CF error becomes a cfErr message; the prior ver
   ok("an unparseable non-2xx body still throws with the HTTP status", /HTTP 502/.test(threw));
 }
 
+console.log("-- deployVersion: an API rejection of code_update_strategy surfaces as a deploy refusal, with no retry and no second request --");
+{
+  const posts: DeploymentsBody[] = [];
+  const stub = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if ((init?.method ?? "GET") === "POST" && /\/deployments$/.test(url)) {
+      posts.push(JSON.parse(String(init!.body)) as DeploymentsBody);
+      return new Response(JSON.stringify({ success: false, errors: [{ code: 10026, message: "unknown field code_update_strategy" }] }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 500 });
+  }) as typeof fetch;
+  let threw: unknown = null;
+  try { await makeCfDeployDriver({ token: TOKEN, accountId: ACCT, scriptName: SCRIPT, fetchImpl: stub }).deployVersion("v-new"); } catch (e) { threw = e; }
+  const msg = threw instanceof Error ? threw.message : "";
+  ok("the rejection throws a DeployRefusal carrying the Cloudflare reason", threw instanceof DeployRefusal && /unknown field code_update_strategy/.test(msg));
+  ok("the refusal says the prior version is still serving and nothing was half-applied", /still serving/.test(msg) && /nothing was half-applied/.test(msg));
+  ok("the refusal says the request asked for the immediate strategy", /immediate Durable Object code update strategy/.test(msg));
+  ok("exactly one deployments request was sent (no silent retry without the field)", posts.length === 1 && posts[0]!.code_update_strategy?.mode === "immediate");
+}
+
 console.log("-- rampVersion: POSTs a TWO-version percentage split (new + prior summing to 100) --");
 {
   let sentBody: DeploymentsBody | null = null;
@@ -375,6 +401,8 @@ console.log("-- rampVersion: POSTs a TWO-version percentage split (new + prior s
   ok("ramp sends TWO versions (new + prior)", Array.isArray(body?.versions) && body!.versions.length === 2);
   ok("ramp serves 25% to the new version", body?.versions?.find((v) => v.version_id === "v-new")?.percentage === 25);
   ok("ramp serves the remaining 75% to the prior version", body?.versions?.find((v) => v.version_id === "v-old")?.percentage === 75);
+  ok("the ramp body carries no code_update_strategy (the split keeps the account default)", body !== null && !("code_update_strategy" in body));
+  ok("the ramp body holds only strategy and versions", body !== null && Object.keys(body).sort().join(",") === "strategy,versions");
 }
 
 console.log("-- rampVersion: an out-of-range percentage is refused before any call (defence in depth) --");

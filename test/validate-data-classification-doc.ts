@@ -29,11 +29,15 @@
 //      resolving in its own tree, and every secret-bearing binding in its own src/env.d.ts and
 //      wrangler.toml is named in its own asset rows, the same coverage check as check 2 runs for the
 //      engine's own bindings. Absent the sibling the check is SKIPPED with a note, and FAILS under
-//      --require, the convention validate-posture-and-docs-parity.ts documents.
+//      --require, the convention validate-posture-and-docs-parity.ts documents. The sibling is read at the
+//      pinned commit (from its git objects, never its working tree), so the
+//      verdict does not move when the vendor control plane's branch moves. Raising the pin re-cites the sibling's
+//      document in the same engine change.
 //
 // Run with `node test/validate-data-classification-doc.ts [--require]`.
 //
 
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -97,11 +101,28 @@ function isCommentLine(line: string): boolean {
 }
 
 const fileCache = new Map<string, string[] | null>();
+// A root listed here is read from the git object of the pinned commit, never from its working tree, so the
+// answer does not depend on where that repository's branch has moved to.
+const pinnedRoots = new Map<string, string>();
+function gitShow(root: string, sha: string, rel: string): string | null {
+  try {
+    return execFileSync("git", ["-C", root, "show", `${sha}:${rel}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
+  } catch {
+    return null;
+  }
+}
 function fileLines(root: string, rel: string): string[] | null {
   const key = `${root}::${rel}`;
   if (fileCache.has(key)) return fileCache.get(key) as string[] | null;
   const p = resolve(root, rel);
-  const lines = existsSync(p) ? readFileSync(p, "utf8").split("\n") : null;
+  const pin = pinnedRoots.get(root);
+  let lines: string[] | null;
+  if (pin !== undefined) {
+    const text = gitShow(root, pin, rel);
+    lines = text === null ? null : text.split("\n");
+  } else {
+    lines = existsSync(p) ? readFileSync(p, "utf8").split("\n") : null;
+  }
   fileCache.set(key, lines);
   return lines;
 }
@@ -270,7 +291,21 @@ if (cpRoot === undefined) {
   ok("a vendor control plane checkout is beside this engine (pass --require to fail instead)", !REQUIRE, "the vendor control plane's data classification not found in any candidate");
   console.log("       control-plane matrix: SKIPPED, no sibling checkout");
 } else {
-  const cpDoc = readFileSync(resolve(cpRoot, CP_DOC), "utf8");
+  // The sibling is graded at its pinned commit, not at its live HEAD. Grading
+  // the live HEAD made this gate depend on when it ran: control-plane commits moved cited lines and added
+  // bindings, and the same engine commit passed or failed by the hour. A pin bump re-cites the sibling's
+  // document in the same engine change, so the pin is the one place the sibling's state is chosen.
+  const cpPin = (process.env.CONTROL_PLANE_PIN ?? "").trim();
+  ok("the vendor control plane pin is a full commit sha", /^[0-9a-f]{40}$/.test(cpPin), `CONTROL_PLANE_PIN reads "${cpPin}"`);
+  const cpPinReachable = /^[0-9a-f]{40}$/.test(cpPin) && gitShow(cpRoot, cpPin, CP_DOC) !== null;
+  ok(`vendor control plane pin ${cpPin.slice(0, 12)} is a commit in the vendor control plane checkout carrying ${CP_DOC}`, cpPinReachable, "run git fetch in the vendor control plane checkout");
+  if (!cpPinReachable) {
+    console.log(`\n${`DATA-CLASSIFICATION-DOC: ${failures} FAILED`} (${checks} checks)\n`);
+    verdictReached(failures, checks);
+    process.exit(1);
+  }
+  pinnedRoots.set(cpRoot, cpPin);
+  const cpDoc = gitShow(cpRoot, cpPin, CP_DOC) as string;
   const cpLines = cpDoc.split("\n");
   const start = cpLines.findIndex((l) => /^#{2,3} .*Protection requirements per level/.test(l));
   ok("control-plane: the matrix section exists", start >= 0);

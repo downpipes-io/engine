@@ -7,7 +7,7 @@
 import { ADMIN_COUNTERS_KEY, type AdminCounters, applyAdminCounters } from "../admin/diag-records.ts";
 import type { AuthMethod, Capability, Role } from "../admin/identity.ts";
 import { validateRecipients } from "../email.ts";
-import { ACK_OUTCOMES, type AckOutcome, type ChannelKind, DELIVERY_FAIL_CODES, type DeliveryFailCode, DIGEST_WINDOW_MS, type DigestBatch, type DigestPeriod, groupDigestDue, NOTIFY_CHANNEL_PREFIX, NOTIFY_HISTORY_CAP, NOTIFY_HISTORY_PREFIX, NOTIFY_RULE_PREFIX, type NotifyChannel, type NotifyEmission, type NotifyHistoryEntry, type NotifyRule, type PendingDigestEntry, resolveDelivery, ruleSelects, RESOLVED_SINK_VERDICTS, type ResolvedSinkVerdict, SINK_SCREEN_VERDICTS, type SinkScreenVerdict, sanitiseEmailPlatformCode, validateChannel, validateRule } from "../notify.ts";
+import { ACK_OUTCOMES, type AckOutcome, type ChannelKind, DEFAULT_RULE_EVENTS, DELIVERY_FAIL_CODES, type DeliveryFailCode, DIGEST_WINDOW_MS, type DigestBatch, type DigestPeriod, groupDigestDue, NOTIFY_CHANNEL_PREFIX, NOTIFY_HISTORY_CAP, NOTIFY_HISTORY_PREFIX, NOTIFY_RULE_PREFIX, type NotifyChannel, type NotifyEmission, type NotifyHistoryEntry, type NotifyRule, type PendingDigestEntry, resolveDelivery, ruleSelects, RESOLVED_SINK_VERDICTS, type ResolvedSinkVerdict, SINK_SCREEN_VERDICTS, type SinkScreenVerdict, sanitiseEmailPlatformCode, validateChannel, validateRule } from "../notify.ts";
 import { drainNotifyDigestFaults } from "../notify-digest.ts";
 import { DOWNPIPE_ID_PATTERN, DOWNPIPE_NAME_MAX_LEN } from "./config-validate.ts";
 import { recordAdminRefusal, recordNotifyDrop, recordVocabDrop, webhookRejectReason } from "./sched-fault-ledger.ts";
@@ -114,7 +114,7 @@ export function NotifyMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // mints a fresh ULID
     // (create) - the server still owns the id space, so a client cannot conjure a chosen id. DEFAULT ON
     // FIRST SETUP: when this is the FIRST channel and NO rule exists yet, a global rule selecting
-    // backup-failure (critical) and backup-stale (warning) is created so failure and stale alerts are on
+    // every event that can arrive at critical severity, plus backup-stale (DEFAULT_RULE_EVENTS), is created so they are on
     // by default; success stays off (digest). It cannot fire on an edit, since an existing channel means
     // existingChannels is non-empty.
     async addNotifyChannel(
@@ -191,8 +191,8 @@ export function NotifyMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         const rule: NotifyRule = {
           id: ruleId,
           scope: { kind: "global" },
-          minSeverity: "warning", // failure (critical) + stale (warning) both pass
-          events: ["backup-failure", "backup-stale"],
+          minSeverity: "warning", // every critical-capable event + stale (warning) pass
+          events: [...DEFAULT_RULE_EVENTS],
           channelIds: [id],
           enabled: true,
         };

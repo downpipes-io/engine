@@ -11,6 +11,8 @@ import {
   severityAtLeast,
   isNotifyEvent,
   NOTIFY_EVENT_NAMES,
+  CRITICAL_PEAK_EVENTS,
+  DEFAULT_RULE_EVENTS,
   classifyReplication,
   isRunEvictionRisk,
   validateChannel,
@@ -549,6 +551,22 @@ function testRuleSelects(): void {
   // ruleSelects: minSeverity gate
   ok("ruleSelects: below minSeverity -> false", ruleSelects(rule("r", { minSeverity: "critical" }), "backup-stale", "warning", "p1") === false);
   ok("ruleSelects: at minSeverity -> true", ruleSelects(rule("r", { minSeverity: "warning" }), "backup-stale", "warning", "p1") === true);
+  // DEFAULT_RULE_EVENTS (the first-channel default rule) holds every event that can arrive at critical:
+  // each base-critical event, each event an emitter raises to critical, and backup-stale. Nothing else.
+  {
+    const listed = new Set<NotifyEvent>(DEFAULT_RULE_EVENTS);
+    for (const e of NOTIFY_EVENT_NAMES.filter((x) => severityOf(x) === "critical")) ok(`default rule events: base-critical ${e} listed`, listed.has(e));
+    for (const e of CRITICAL_PEAK_EVENTS) {
+      ok(`default rule events: raised-to-critical ${e} listed`, listed.has(e));
+      ok(`default rule events: ${e} base severity is below critical`, severityOf(e) !== "critical");
+    }
+    ok("default rule events: posture-regression and run-at-risk-eviction are the raised-to-critical events", CRITICAL_PEAK_EVENTS.length === 2 && CRITICAL_PEAK_EVENTS.includes("posture-regression") && CRITICAL_PEAK_EVENTS.includes("run-at-risk-eviction"));
+    ok("default rule events: backup-stale listed", listed.has("backup-stale"));
+    ok("default rule events: no success-class event", [...listed].every((e) => !isSuccessClass(e)));
+    ok("default rule events: no duplicates", listed.size === DEFAULT_RULE_EVENTS.length);
+    const r = rule("r", { minSeverity: "warning", events: [...DEFAULT_RULE_EVENTS] });
+    for (const e of listed) ok(`ruleSelects: default rule selects ${e} at its peak severity`, ruleSelects(r, e, CRITICAL_PEAK_EVENTS.includes(e) ? "critical" : severityOf(e), "p1") === true);
+  }
   // ruleSelects: events list
   ok("ruleSelects: event in list -> true", ruleSelects(rule("r", { events: ["backup-failure"] }), "backup-failure", "critical", "p1") === true);
   ok("ruleSelects: event not in list -> false", ruleSelects(rule("r", { events: ["backup-stale"] }), "backup-failure", "critical", "p1") === false);

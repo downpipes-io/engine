@@ -20,6 +20,7 @@
 
 import { handleAdmin } from "../src/admin/router.ts";
 import { rateLimitKey } from "../src/admin/router-core.ts";
+import { releaseOfVersion, type UpdateHistoryEntries } from "../src/admin/router-updates-shared.ts";
 import { RATE_LIMIT_PREFIX } from "../src/sched/scheduler-do-limits.ts";
 import { fetchAdminCounters } from "../src/admin/support-sections-diag.ts";
 import { SchedulerDO } from "../src/sched/scheduler-do.ts";
@@ -801,7 +802,9 @@ async function main(): Promise<void> {
       await seedPending({ fromVersion: "v-prior", toVersion: liveVersionId, recommendedVersion: ENGINE_VERSION, riskClass: "routine", promotedAt: "not-a-number", promotedBy: OWNER });
       accountOn = false;
       const r = await call(OWNER, "POST", "/admin/update/settle", { token: DEPLOY_TOKEN });
-      ok("settle with a token but no engine account -> 400", r.status === 400 && /Cloudflare account is not marked/.test(String((await jsonOf(r)).error)));
+      const err = String((await jsonOf(r)).error);
+      ok("settle with a token but no engine account -> 400", r.status === 400 && /Cloudflare account is not marked/.test(err));
+      ok("the settle's account refusal names the remedy (choose it under Sources)", /choose it under Sources/.test(err));
       accountOn = true;
     }
     {
@@ -1021,18 +1024,58 @@ async function main(): Promise<void> {
       await seedPending({ fromVersion: "v-prior", toVersion: "v-new", recommendedVersion: ENGINE_VERSION, promotedAt: Date.now(), promotedBy: OWNER });
       accountOn = false;
       const r = await call(OWNER, "POST", "/admin/update/rollback", { token: DEPLOY_TOKEN });
-      ok("rollback with a target but no engine account -> 400", r.status === 400 && /Cloudflare account is not marked/.test(String((await jsonOf(r)).error)));
+      const err = String((await jsonOf(r)).error);
+      ok("rollback with a target but no engine account -> 400", r.status === 400 && /Cloudflare account is not marked/.test(err));
+      ok("the rollback's account refusal names the remedy (choose it under Sources)", /choose it under Sources/.test(err));
       accountOn = true;
+    }
+    {
+      // STALE-TARGET GUARD (engine arm): the confirm named v-older, the recorded known-good is v-prior ->
+      // 409, refused BEFORE the token is read (no deploy, the pending record is untouched).
+      // The per-caller rate window accumulates across this file (GROUP I relies on it), so this block hands
+      // it back exactly as it found it rather than spending the headroom of the groups below.
+      const rateWindow = structuredClone(sched.storage.rawGet(OWNER_RATE_KEY));
+      // THE PLAN NAMES THE TARGET AS A RELEASE: an apply from here deployed v-prior as release 0.0.1 (a release
+      // below every floor this file sets, so the history entry moves no floor), so the dry run carries toRelease.
+      await seedSettled({ outcome: "applied", fromVersion: "v-before", toVersion: "v-prior", recommendedVersion: "0.0.1", at: Date.now(), by: OWNER });
+      await seedPending({ fromVersion: "v-prior", toVersion: "v-new", recommendedVersion: ENGINE_VERSION, promotedAt: Date.now(), promotedBy: OWNER });
+      const plan = await jsonOf(await call(OWNER, "POST", "/admin/update/rollback", { dryRun: true }));
+      ok("the rollback plan names the target id and the release it was applied as", plan.outcome === "dry-run" && plan.toVersion === "v-prior" && plan.toRelease === "0.0.1");
+      // The plan says the guard exists, so the console promises a refusal only to an engine that makes one.
+      ok("the engine rollback plan advertises the stale-target guard (guardsTarget: true)", plan.guardsTarget === true);
+      // releaseOfVersion reads only an APPLIED entry of the SAME component, newest first, and never passes on a
+      // value that is not a release (a rollback record carries a version id in recommendedVersion).
+      const hist = { history: [
+        { component: "console", outcome: "applied", toVersion: "x", recommendedVersion: "0.7.1" },
+        { outcome: "applied", toVersion: "x", recommendedVersion: "0.3.10" },
+        { outcome: "rolled-back", toVersion: "x", recommendedVersion: "0.3.99" },
+        { outcome: "applied", toVersion: "y", recommendedVersion: "8e2dcc0c-8071-429f-aff6-2c79d48c185e" },
+      ] };
+      ok("releaseOfVersion: the engine's applied entry, not the console's or a rolled-back one", releaseOfVersion(hist, "engine", "x") === "0.3.10" && releaseOfVersion(hist, "console", "x") === "0.7.1");
+      ok("releaseOfVersion: a version id in the release field is not passed on, and an unknown id has no release", releaseOfVersion(hist, "engine", "y") === undefined && releaseOfVersion(hist, "engine", "z") === undefined && releaseOfVersion({}, "engine", "x") === undefined);
+      const r = await call(OWNER, "POST", "/admin/update/rollback", { token: DEPLOY_TOKEN, expectToVersion: "v-older" });
+      const j = await jsonOf(r);
+      ok("rollback confirmed against a stale target -> 409", r.status === 409);
+      ok("the stale refusal says nothing changed and names no version id (the console never shows one)", /nothing was changed/.test(String(j.error)) && !/v-prior|v-older/.test(String(j.error)));
+      const st = await jsonOf(await call(OWNER, "GET", "/admin/update/status"));
+      ok("the stale rollback deployed nothing (the pending verification is still open on v-prior)", (st.pending as { fromVersion?: string } | null)?.fromVersion === "v-prior");
+      const noTok = await call(OWNER, "POST", "/admin/update/rollback", { expectToVersion: "v-older" });
+      ok("the stale guard runs before the token gate (no token, stale target -> 409, not the token 400)", noTok.status === 409);
+      const bad = await call(OWNER, "POST", "/admin/update/rollback", { token: DEPLOY_TOKEN, expectToVersion: 7 });
+      ok("a non-string expectToVersion -> 400", bad.status === 400 && /expectToVersion/.test(String((await jsonOf(bad)).error)));
+      if (rateWindow !== undefined) sched.storage.rawPut(OWNER_RATE_KEY, rateWindow);
     }
     {
       // Full rollback: target v-prior, live is v-live (differs), deploy succeeds, canary pending ->
       // reverted-unverified; the route records the update-rolled-back audit + clears the pending.
-      // WORKER_NAME absent exercises the scriptName default branch.
+      // WORKER_NAME absent exercises the scriptName default branch. The request carries the confirmed
+      // target (expectToVersion v-prior, the recorded known-good), so it proceeds exactly as an
+      // unconditional rollback does; the failed-deploy case below sends none and keeps the unconditional arm.
       await seedPending({ fromVersion: "v-prior", toVersion: "v-new", recommendedVersion: ENGINE_VERSION, promotedAt: Date.now(), promotedBy: OWNER });
       workerNameOn = false;
-      const r = await call(OWNER, "POST", "/admin/update/rollback", { token: DEPLOY_TOKEN });
+      const r = await call(OWNER, "POST", "/admin/update/rollback", { token: DEPLOY_TOKEN, expectToVersion: "v-prior" });
       const j = await jsonOf(r);
-      ok("rollback deploys the known-good, canary unconfirmed -> 200 reverted-unverified", r.status === 200 && j.outcome === "reverted-unverified" && j.toVersion === "v-prior");
+      ok("rollback confirmed against the current target deploys the known-good, canary unconfirmed -> 200 reverted-unverified", r.status === 200 && j.outcome === "reverted-unverified" && j.toVersion === "v-prior");
       workerNameOn = true;
     }
     {
@@ -1160,6 +1203,18 @@ async function main(): Promise<void> {
       await seedPending({ fromVersion: "v-prior", toVersion: liveVersionId, recommendedVersion: "0.4.0", percentage: 25, promotedAt: Date.now(), promotedBy: OWNER });
       const r = await call(OWNER, "POST", "/admin/update/ramp/settle", {});
       ok("ramp-settle with a pending, no token -> 400 token-required", r.status === 400 && /paste the one-shot deploy token/.test(String((await jsonOf(r)).error)));
+    }
+    {
+      // Pending present, token present, NO engine account marked -> 400 naming the remedy. The per-caller rate
+      // window is handed back as found, so the groups below keep their headroom.
+      const rateWindow = structuredClone(sched.storage.rawGet(OWNER_RATE_KEY));
+      await seedPending({ fromVersion: "v-prior", toVersion: liveVersionId, recommendedVersion: "0.4.0", percentage: 25, promotedAt: Date.now(), promotedBy: OWNER });
+      accountOn = false;
+      const r = await call(OWNER, "POST", "/admin/update/ramp/settle", { token: DEPLOY_TOKEN });
+      const err = String((await jsonOf(r)).error);
+      ok("ramp-settle with no engine account -> 400 naming the remedy (choose it under Sources)", r.status === 400 && /Cloudflare account is not marked/.test(err) && /choose it under Sources/.test(err));
+      accountOn = true;
+      if (rateWindow !== undefined) sched.storage.rawPut(OWNER_RATE_KEY, rateWindow);
     }
     {
       // SUPERSEDED: the live version (deployments LIST = v-live) differs from pending.toVersion, and it is
@@ -1561,9 +1616,25 @@ async function main(): Promise<void> {
       // a redundant second rollback is an idempotent "already".
       const before = await jsonOf(await call(OWNER, "GET", "/admin/update/status"));
       const target = (before.lastConsole as { fromVersion?: string } | null)?.fromVersion;
-      const rb = await call(OWNER, "POST", "/admin/update/rollback", { components: ["console"], token: DEPLOY_TOKEN });
+      // STALE-TARGET GUARD (console arm): a confirm against a version that is not the console's recorded
+      // known-good is refused 409 before any deploy; the refusal names neither version. The rate window is
+      // handed back as found, the same as the engine-arm block.
+      const rateWindow = structuredClone(sched.storage.rawGet(OWNER_RATE_KEY));
+      const stale = await call(OWNER, "POST", "/admin/update/rollback", { components: ["console"], token: DEPLOY_TOKEN, expectToVersion: "0.0.1-not-the-target" });
+      const staleJ = await jsonOf(stale);
+      ok("console rollback confirmed against a stale target -> 409, nothing changed", stale.status === 409 && /nothing was changed/.test(String(staleJ.error)) && !String(staleJ.error).includes("0.0.1-not-the-target"));
+      const stillThere = await jsonOf(await call(OWNER, "GET", "/admin/update/status"));
+      ok("the stale console rollback deployed nothing (the console record is unchanged)", JSON.stringify(stillThere.lastConsole) === JSON.stringify(before.lastConsole));
+      // The console arm's account refusal names the same remedy as the engine arm.
+      accountOn = false;
+      const unmarked = await call(OWNER, "POST", "/admin/update/rollback", { components: ["console"], token: DEPLOY_TOKEN, expectToVersion: target });
+      const unErr = String((await jsonOf(unmarked)).error);
+      ok("console rollback with no engine account -> 400 naming the remedy (choose it under Sources)", unmarked.status === 400 && /Cloudflare account is not marked/.test(unErr) && /choose it under Sources/.test(unErr));
+      accountOn = true;
+      if (rateWindow !== undefined) sched.storage.rawPut(OWNER_RATE_KEY, rateWindow);
+      const rb = await call(OWNER, "POST", "/admin/update/rollback", { components: ["console"], token: DEPLOY_TOKEN, expectToVersion: target });
       const rj = await jsonOf(rb);
-      ok("console rollback re-deploys the recorded prior console version (confirmed) -> reverted", rb.status === 200 && rj.outcome === "reverted" && rj.toVersion === target);
+      ok("console rollback confirmed against the current target re-deploys the recorded prior console version -> reverted", rb.status === 200 && rj.outcome === "reverted" && rj.toVersion === target);
       const rb2 = await call(OWNER, "POST", "/admin/update/rollback", { components: ["console"], token: DEPLOY_TOKEN });
       ok("a redundant console rollback is an idempotent 'already'", rb2.status === 200 && (await jsonOf(rb2)).outcome === "already");
     }
@@ -1661,6 +1732,11 @@ async function main(): Promise<void> {
       // never an engine rollback, whatever component is picked.
       const plan = await jsonOf(await call(OWNER, "POST", "/admin/update/rollback", rollbackPlanBody(["console"])));
       ok("the console's rollback PLAN describes the CONSOLE (it described the engine)", plan.component === "console" && plan.outcome === "dry-run" && plan.toVersion === consoleTarget);
+      // The console arm names its target as the console release that deployed it (looked up in the console's
+      // own history entries, never the engine's), and advertises the stale-target guard like the engine arm.
+      const consoleRelease = releaseOfVersion(stBefore as { history?: UpdateHistoryEntries }, "console", String(consoleTarget));
+      ok(`the console's rollback plan names the console release that deployed the target (got ${String(plan.toRelease)})`, typeof consoleRelease === "string" && plan.toRelease === consoleRelease);
+      ok("the console rollback plan advertises the stale-target guard (guardsTarget: true)", plan.guardsTarget === true);
 
       // THE LIVE ROLLBACK the console fires.
       const rb = await call(OWNER, "POST", "/admin/update/rollback", rollbackUpdateBody(DEPLOY_TOKEN, ["console"]));

@@ -1,7 +1,7 @@
 import { buildDestination, type RuntimeDestConfig } from "../dest/factory.ts";
 import { doURL } from "../do-url.ts";
 import type { Env } from "../env.d.ts";
-import { integrityError } from "../format/integrity-error.ts";
+import { danglingSegmentError } from "../format/integrity-error.ts";
 import { type ObjectStore, openRun, openRunWithMaster, readRunCapsule, type Run, type RunCapsule } from "../format/reader.ts";
 import { loadIdentity, loadSigner, operationalReadbackPrivate, verifierFrom } from "../keys-env.ts";
 
@@ -34,12 +34,12 @@ export async function openVerifiedRun(env: Env, runId: string, destOverride?: Ru
       if (!r) {
         // INT-3: distinguish a missing SEGMENT (the run's content-addressed bulk data, which the signed
         // root commits to) from a missing run-tree object (root/shard under run/...). A gone `seg/` object
-        // is a COMPLETENESS shortfall of a present, signed run -- a tamper-equivalent integrity signal that
-        // must surface LOUD and never fall through to a 3-2-1 replica -- so it is typed as a structured
-        // integrity failure here, at the source, exactly mirroring the deleted-shard completeness class. A
+        // is a COMPLETENESS shortfall of a present, signed run, typed as a branded integrity failure here:
+        // read alone it is terminal; a pass that finds ONLY absent segments reports segment-missing, which a
+        // replica can remedy, and any altered record keeps the strict answer (restore-reasons.ts). A
         // missing run/<id>/... object means the run is absent at THIS destination (the genuine availability
         // / DR case), so it stays the plain "is missing" error the classifier routes to the replica fallback.
-        if (k.startsWith("seg/")) throw integrityError(`object ${k} is missing`);
+        if (k.startsWith("seg/")) throw danglingSegmentError(`object ${k} is missing`);
         throw new Error(`object ${k} is missing`);
       }
       return r.body;
@@ -60,7 +60,7 @@ export async function openVerifiedRun(env: Env, runId: string, destOverride?: Ru
 // respects: it does NOT read OPERATIONAL_PRIVATE (it needs just SIGNER_PRIVATE, present in break-glass-only),
 // and the per-run master is supplied through openRunWithMaster rather than derived from a held identity. The
 // store is kept byte-for-byte identical to openVerifiedRun's on purpose, so a missing SEGMENT of a signed run
-// surfaces as the same LOUD integrity failure (never a fall-through to a 3-2-1 replica) whether the restore
+// surfaces as the same absent-segment failure (judged by the same rule) whether the restore
 // used the operational key or a browser master: only the SOURCE of the decrypt key differs between the two,
 // never the integrity handling downstream. The shared key-commitment check inside openRunWith validates the
 // master against the signed run (reader.ts openRunWith), so a WRONG or CROSS-RUN master fails closed before a
@@ -78,12 +78,12 @@ export async function openRunFromMaster(env: Env, runId: string, master: Uint8Ar
     get: async (k: string) => {
       const r = await dest.get(k);
       if (!r) {
-        // INT-3: a gone SEGMENT (`seg/`) is a completeness shortfall of a present, signed run -- a tamper-
-        // equivalent integrity failure that must surface LOUD and never fall through to a 3-2-1 replica -- so
-        // it is typed as a structured integrity failure at the source, identically to openVerifiedRun above. A
+        // INT-3: a gone SEGMENT (`seg/`) is a completeness shortfall of a present, signed run, typed as a
+        // structured, branded integrity failure at the source, identically to openVerifiedRun above
+        // (read alone it is terminal; a pass over only absent segments reports segment-missing). A
         // missing run-tree object means the run is absent at THIS destination (the genuine availability / DR
         // case), so it stays the plain "is missing" error the classifier routes to the replica fallback.
-        if (k.startsWith("seg/")) throw integrityError(`object ${k} is missing`);
+        if (k.startsWith("seg/")) throw danglingSegmentError(`object ${k} is missing`);
         throw new Error(`object ${k} is missing`);
       }
       return r.body;

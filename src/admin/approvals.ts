@@ -29,13 +29,13 @@ import { hexEncode } from "../crypto/bytes.ts";
 import { sha384 } from "../crypto/primitives.ts";
 import { canonicalJSON } from "../format/canonjson.ts";
 import type { GovernanceRefusalReason } from "../sched/sched-fault-ledger.ts";
-// The plan hash binds the resolved cf-config surface allow-list, which is derived from the live
-// registry so that adding a writer re-arms outstanding approvals automatically.
+// The plan hash binds the resolved cf-config surface allow-list, derived from the live registry so that adding a writer re-arms outstanding approvals automatically.
 import { cfIdFault } from "../sources/cf-config-core.ts";
 import { CF_CONFIG_SURFACES } from "../sources/cf-config-surfaces.ts";
 import { PROVEN_WRITE_SURFACES } from "../sources/cf-config-write-generated.ts";
 import { selectorPrefixFault } from "../sources/selector.ts";
 import type { AuditTarget } from "./audit-types.ts";
+import { canonicalSubject, sameEmail, sameSubject } from "./dual-control-identity.ts";
 import type { Capability } from "./identity-rbac.ts";
 import type { RestoreRequest } from "./restore-types.ts";
 
@@ -480,7 +480,7 @@ export function isUsableApproval(record: RestoreApproval | null, now: number): b
   if (record === null) return false;
   if (effectiveStatus(record, now) !== "approved") return false;
   if (!record.approverSubject) return false;
-  if (record.approverSubject === record.requesterSubject) return false; // maker != checker (by subject)
+  if (sameSubject(record.approverSubject, record.requesterSubject)) return false; // maker != checker (by canonical subject)
   return true;
 }
 
@@ -515,7 +515,7 @@ export function classifyRestoreApplyRefusal(record: RestoreApproval | null, now:
   if (status === "requested") return "pending";
   // status === "approved" from here: the record IS approved and the maker/checker rule is what refused it.
   if (!record.approverSubject) return "missing-approver";
-  if (record.approverSubject === record.requesterSubject) return "self-approval";
+  if (sameSubject(record.approverSubject, record.requesterSubject)) return "self-approval";
   return "terminal-state"; // unreachable while this mirrors isUsableApproval; never invent a cause, never widen the enum
 }
 
@@ -588,12 +588,12 @@ export class TooSoonRefusal extends Error {
 }
 
 export function canApprove(record: RestoreApproval, approverEmail: string | null, approverSubject: string | null, now: number): GovernanceDecision {
-  if (approverSubject !== null && approverSubject === record.requesterSubject) {
+  if (approverSubject !== null && sameSubject(approverSubject, record.requesterSubject)) {
     return { ok: false, reason: "cannot approve your own request", reasonCode: "self-approval" };
   }
   // Email floor (belt-and-suspenders): refuse a same-display-email self-approval even when the
-  // subjects differ, exactly as canApproveChange / canApproveOwnerAction do.
-  if (approverEmail !== null && approverEmail === record.requestedBy) {
+  // subjects differ; both axes compare in one canonical form (dual-control-identity.ts).
+  if (approverEmail !== null && sameEmail(approverEmail, record.requestedBy)) {
     return { ok: false, reason: "cannot approve your own request", reasonCode: "self-approval" };
   }
   const status = effectiveStatus(record, now);
@@ -703,5 +703,8 @@ export function viewStatus(record: RestoreApproval, now: number): RestoreApprova
 // view (callerIsApprover); it never matches a requester subject.
 export function canRequesterSee(record: RestoreApproval, callerSubject: string | null, callerIsApprover: boolean): boolean {
   if (callerIsApprover) return true;
-  return callerSubject !== null && record.requesterSubject === callerSubject;
+  // Both sides in the one comparison form. An empty or damaged side never names a requester, so two damaged
+  // sides do not match.
+  const requester = canonicalSubject(record.requesterSubject);
+  return callerSubject !== null && requester !== "" && requester === canonicalSubject(callerSubject);
 }

@@ -158,8 +158,7 @@ export const UNPROVEN_WRITE_CAUSES: ReadonlyMap<string, string> = new Map([
 // reason at the point of exemption.
 //
 // AN ENTRY HERE CLAIMS NOBODY ANYWHERE RE-EXERCISES THE SURFACE. If a prover outside this repo does, it
-// belongs in LIVE_ROUTE_ELSEWHERE below, which carries a clock. The note there names two entries that were
-// wrong on exactly that point.
+// belongs in LIVE_ROUTE_ELSEWHERE below, which carries a clock.
 export const NO_LIVE_ROUTE_HERE: ReadonlyMap<string, string> = new Map([
   ["page-rules", "the account refuses the READ, so no harness can drive it here"],
   ["account-custom-page-assets", "quota of zero: the create is refused before anything downstream runs"],
@@ -173,11 +172,10 @@ export const NO_LIVE_ROUTE_HERE: ReadonlyMap<string, string> = new Map([
 // LIVE_ROUTE_ELSEWHERE is the OTHER kind of exemption from the live suite's coverage check, kept separate
 // from NO_LIVE_ROUTE_HERE deliberately.
 //
-// `rulesets` and `zone-settings` belong here rather than in NO_LIVE_ROUTE_HERE, because a standing harness
-// DOES reproduce them: it arms them on a throwaway zone, damages them outside the product, restores
-// through the console, and reads Cloudflare back to prove the value returned. `zone-settings` sits here
-// precisely BECAUSE it is the only surface served by the inline hand-written keyed-member writer, and
-// `rulesets` because it is the only one whose restore mints fresh server ids.
+// A surface belongs here, rather than in NO_LIVE_ROUTE_HERE, when a standing harness outside this repo
+// reproduces it: it arms the surface on a throwaway zone, damages it outside the product, restores through
+// the console, and reads Cloudflare back to prove the value returned. No surface is exempt on that basis
+// today; zone settings and zone rulesets are captured and verified but are not offered for restore.
 //
 // AN EXEMPTION MUST BE ABLE TO EXPIRE, so each entry carries the same shape as the refusal ledger in the
 // harness: an entry names the prover, the ledger KIND that prover banks, and the date the route was
@@ -200,30 +198,7 @@ export interface LiveRouteElsewhere {
   windowDays?: number;
   why: string;
 }
-export const LIVE_ROUTE_ELSEWHERE: ReadonlyMap<string, LiveRouteElsewhere> = new Map([
-  [
-    "rulesets",
-    {
-      prover: "spec/journeys/cf-config-roundtrip.spec.ts",
-      repo: "harness",
-      banks: "console-product",
-      since: "2026-10-29",
-      windowDays: 14,
-      why: "hand-written writer, and no engine harness drives it. The console round trip arms a WAF custom-phase rule, damages it, restores through the console and matches on description because the restore mints fresh server ids. No console-product row is banked and no recent run is on record, so the claim is unproven and stands for 14 days",
-    },
-  ],
-  [
-    "zone-settings",
-    {
-      prover: "spec/journeys/cf-config-roundtrip.spec.ts",
-      repo: "harness",
-      banks: "console-product",
-      since: "2026-10-29",
-      windowDays: 14,
-      why: "the inline hand-written keyed-member writer, PATCHing only changed members at their own endpoints. No engine harness reaches it; the console round trip overwrites a member and reads it back. No console-product row is banked and no recent run is on record, so the claim is unproven and stands for 14 days",
-    },
-  ],
-]);
+export const LIVE_ROUTE_ELSEWHERE: ReadonlyMap<string, LiveRouteElsewhere> = new Map<string, LiveRouteElsewhere>();
 export const PROVEN_WRITE_SURFACES: ReadonlySet<string> = new Set([
   // Proven by flipping zone_defaults.multi_provider. It was unprovable until the writer learnt
   // to diff INTO nested objects: the whole-object PATCH carries the `soa` block on every write, and a Free
@@ -277,8 +252,6 @@ export const PROVEN_WRITE_SURFACES: ReadonlySet<string> = new Set([
   "email-routing",
   // Hand-written and shipped before this sweep.
   "dns",
-  "zone-settings",
-  "rulesets",
   "account-rulesets",
   "page-rules",
   "firewall-access-rules",

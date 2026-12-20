@@ -209,61 +209,90 @@ for (const cause of [...LIVE_KINDS].length > 0 ? ["counted", "writer-changed", "
   }
 }
 
-// AN EXEMPTION THAT NOTHING BACKS, AGED PAST THE WINDOW, LAPSES. Driven against a clock far enough forward
-// that every LIVE_ROUTE_ELSEWHERE claim has outlived its window with no row behind it.
-const newestSince = Math.max(...[...LIVE_ROUTE_ELSEWHERE.values()].map((c) => Date.parse(c.since)));
-const farFuture = new Date(newestSince + (EXPIRY_DAYS + 2) * 86_400_000);
-const lapsedThen = judgeProofs([], fps, productPath, farFuture);
-check(
-  lapsedThen.lapsed.length === LIVE_ROUTE_ELSEWHERE.size,
-  `an exemption claiming a prover elsewhere lapses when no row of its kind is ever banked (${lapsedThen.lapsed.length} of ${LIVE_ROUTE_ELSEWHERE.size} lapsed at +${EXPIRY_DAYS + 2} days)`,
-);
-// A claim with its own shorter window lapses when THAT window ends, not at EXPIRY_DAYS: it stands the day
-// before its window ends and has lapsed the day after.
-for (const [id, claim] of LIVE_ROUTE_ELSEWHERE) {
-  if (claim.windowDays === undefined) continue;
-  const at = (days: number) => new Date(Date.parse(claim.since) + days * 86_400_000);
-  const before = judgeProofs([], fps, productPath, at(claim.windowDays - 1)).lapsed.some((l) => l.surface === id);
-  const after = judgeProofs([], fps, productPath, at(claim.windowDays + 1)).lapsed.some((l) => l.surface === id);
-  check(!before && after, `${id}'s ${claim.windowDays}-day window is the one that ages it (standing at day ${claim.windowDays - 1}: ${!before}, lapsed at day ${claim.windowDays + 1}: ${after})`);
-  const onLastDay = judgeProofs([], fps, productPath, at(claim.windowDays)).lapsed.some((l) => l.surface === id);
-  check(!onLastDay, `${id}'s claim still stands on day ${claim.windowDays}, the last day of its window`);
-}
-// A window that cannot be read lapses the claim at once, even one day after its since date, rather than
-// falling back to EXPIRY_DAYS. Driven by putting each unreadable window on a real entry, then putting the
-// entry back.
-const [windowProbeId, real] = [...LIVE_ROUTE_ELSEWHERE.entries()][0] ?? [];
-check(windowProbeId !== undefined && real !== undefined, "there is a LIVE_ROUTE_ELSEWHERE entry to put an unreadable window on");
-if (windowProbeId !== undefined && real !== undefined) {
-  const entries = LIVE_ROUTE_ELSEWHERE as Map<string, LiveRouteElsewhere>;
-  const dayOne = new Date(Date.parse(real.since) + 86_400_000);
+// THE LAPSE PROBES RUN AGAINST A SYNTHETIC CLAIM. The live LIVE_ROUTE_ELSEWHERE map may hold any number of
+// entries, including none, and a probe that needs "the first entry" or "the newest entry" is vacuous or
+// fails the moment the map is empty. So the test installs one claim of its own under a dedicated id that no
+// surface carries, grades the judge against it, and removes it again, whether the probes pass or throw. The
+// id is never a real surface, so it can never shadow a real entry. Every real entry is still graded by the
+// lapse check in section 3 and by the loops in section 5.
+const exemptions = LIVE_ROUTE_ELSEWHERE as Map<string, LiveRouteElsewhere>;
+const SYNTHETIC_ID = "synthetic-lapse-probe";
+check(!catalogue.some((s) => s.id === SYNTHETIC_ID) && !exemptions.has(SYNTHETIC_ID), "the synthetic claim's id is no surface in the catalogue and no entry in the map, so installing it shadows nothing");
+const SYNTHETIC: LiveRouteElsewhere = {
+  prover: "spec/journeys/synthetic-lapse-probe.spec.ts",
+  repo: "harness",
+  banks: "console-product",
+  since: "2026-11-12",
+  windowDays: 14,
+  why: "a synthetic claim installed by this test so the lapse probes are graded whether or not the live map has entries",
+};
+exemptions.set(SYNTHETIC_ID, SYNTHETIC);
+try {
+  check(exemptions.get(SYNTHETIC_ID) === SYNTHETIC, "the synthetic claim is installed, so the lapse probes below have an entry to grade");
+
+  // AN EXEMPTION THAT NOTHING BACKS, AGED PAST THE WINDOW, LAPSES. Driven against a clock far enough forward
+  // that every claim in the map has outlived its window with no row behind it.
+  const newestSince = Math.max(...[...exemptions.values()].map((c) => Date.parse(c.since)));
+  const farFuture = new Date(newestSince + (EXPIRY_DAYS + 2) * 86_400_000);
+  const lapsedThen = judgeProofs([], fps, productPath, farFuture);
+  check(
+    lapsedThen.lapsed.length === exemptions.size,
+    `an exemption claiming a prover elsewhere lapses when no row of its kind is ever banked (${lapsedThen.lapsed.length} of ${exemptions.size} lapsed at +${EXPIRY_DAYS + 2} days)`,
+  );
+  check(lapsedThen.lapsed.some((l) => l.surface === SYNTHETIC_ID), "the synthetic claim is among those that lapse, so this probe grades at least one entry");
+  // A claim with its own shorter window lapses when THAT window ends, not at EXPIRY_DAYS: it stands the day
+  // before its window ends and has lapsed the day after.
+  for (const [id, claim] of exemptions) {
+    if (claim.windowDays === undefined) continue;
+    const at = (days: number) => new Date(Date.parse(claim.since) + days * 86_400_000);
+    const before = judgeProofs([], fps, productPath, at(claim.windowDays - 1)).lapsed.some((l) => l.surface === id);
+    const after = judgeProofs([], fps, productPath, at(claim.windowDays + 1)).lapsed.some((l) => l.surface === id);
+    check(!before && after, `${id}'s ${claim.windowDays}-day window is the one that ages it (standing at day ${claim.windowDays - 1}: ${!before}, lapsed at day ${claim.windowDays + 1}: ${after})`);
+    const onLastDay = judgeProofs([], fps, productPath, at(claim.windowDays)).lapsed.some((l) => l.surface === id);
+    check(!onLastDay, `${id}'s claim still stands on day ${claim.windowDays}, the last day of its window`);
+  }
+  // A window that cannot be read lapses the claim at once, even one day after its since date, rather than
+  // falling back to EXPIRY_DAYS. Driven by putting each unreadable window on the synthetic claim, then
+  // putting the claim back.
+  const dayOne = new Date(Date.parse(SYNTHETIC.since) + 86_400_000);
   for (const bad of [0, -1, 1.5, EXPIRY_DAYS + 1, Number.NaN, Number.POSITIVE_INFINITY, "14" as unknown as number, null as unknown as number]) {
-    entries.set(windowProbeId, { ...real, windowDays: bad });
+    exemptions.set(SYNTHETIC_ID, { ...SYNTHETIC, windowDays: bad });
     let hit: string | undefined;
     try {
-      hit = judgeProofs([], fps, productPath, dayOne).lapsed.find((l) => l.surface === windowProbeId)?.detail;
+      hit = judgeProofs([], fps, productPath, dayOne).lapsed.find((l) => l.surface === SYNTHETIC_ID)?.detail;
     } finally {
-      entries.set(windowProbeId, real);
+      exemptions.set(SYNTHETIC_ID, SYNTHETIC);
     }
-    check(hit?.includes("windowDays") === true, `a windowDays of ${typeof bad === "string" ? JSON.stringify(bad) : String(bad)} lapses ${windowProbeId}'s claim on day 1 instead of reading as ${EXPIRY_DAYS} days`);
+    check(hit?.includes("windowDays") === true, `a windowDays of ${typeof bad === "string" ? JSON.stringify(bad) : String(bad)} lapses ${SYNTHETIC_ID}'s claim on day 1 instead of reading as ${EXPIRY_DAYS} days`);
   }
+  // And it does NOT lapse while a counting row of its own kind exists, or the check would just be a clock.
+  // A row only counts for an in-band surface, so this probe installs the same claim under an in-band surface
+  // that has no real entry of its own, and removes it again.
+  const BACKED_ID = inBand.find((id) => !exemptions.has(id));
+  check(BACKED_ID !== undefined, "an in-band surface with no real exemption exists to carry the backed-claim probe");
+  if (BACKED_ID !== undefined) {
+    exemptions.set(BACKED_ID, SYNTHETIC);
+    try {
+    const backedRow: ProofRow = {
+      ...base,
+      surface: BACKED_ID,
+      kind: "console-product",
+      provedAt: new Date(farFuture.getTime() - 86_400_000).toISOString(),
+      prover: "spec/journeys/cf-config-roundtrip.spec.ts",
+      repo: "harness",
+      writerFingerprint: fps.get(BACKED_ID)!.fingerprint,
+      productPathFingerprint: productPath,
+    };
+    const backed = judgeProofs([backedRow], fps, productPath, farFuture);
+    check(!backed.lapsed.some((l) => l.surface === BACKED_ID), `a live row of the declared kind keeps ${BACKED_ID}'s exemption standing, so the lapse check is evidence-driven and not merely a clock`);
+    } finally {
+      exemptions.delete(BACKED_ID);
+    }
+  }
+} finally {
+  exemptions.delete(SYNTHETIC_ID);
 }
-// And it does NOT lapse while a counting row of its own kind exists, or the check would just be a clock.
-const elsewhereId = [...LIVE_ROUTE_ELSEWHERE.keys()][0];
-if (elsewhereId !== undefined) {
-  const backedRow: ProofRow = {
-    ...base,
-    surface: elsewhereId,
-    kind: "console-product",
-    provedAt: new Date(farFuture.getTime() - 86_400_000).toISOString(),
-    prover: "spec/journeys/cf-config-roundtrip.spec.ts",
-    repo: "harness",
-    writerFingerprint: fps.get(elsewhereId)!.fingerprint,
-    productPathFingerprint: productPath,
-  };
-  const backed = judgeProofs([backedRow], fps, productPath, farFuture);
-  check(!backed.lapsed.some((l) => l.surface === elsewhereId), `a live row of the declared kind keeps ${elsewhereId}'s exemption standing, so the lapse check is evidence-driven and not merely a clock`);
-}
+check(!exemptions.has(SYNTHETIC_ID) && [...exemptions.values()].every((c) => c !== SYNTHETIC), "the synthetic claim is removed again, so the live map is exactly as the source declares it");
 
 // ---- 5. THE EXEMPTION LISTS ARE DISJOINT AND HONEST ---------------------------------------------------
 console.log(`\n-- the two exemption lists --`);

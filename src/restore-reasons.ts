@@ -3,7 +3,7 @@
 // replica-fallback consumer (router-sources.ts withRunDestFallback), so they live here to stop the coupling
 // drifting silently: a grep or type pins every producer and the consumer to the same literal.
 
-import { integrityCategoryOf, isIntegrityFailure } from "./format/integrity-error.ts";
+import { integrityCategoryOf, isDanglingSegmentFailure, isIntegrityFailure } from "./format/integrity-error.ts";
 
 // REASON_INTEGRITY is the classifier reason for a verification failure that is NOT availability: a bad
 // signature, a key-commitment mismatch, a per-record or Merkle hash mismatch, a completeness shortfall
@@ -75,6 +75,67 @@ export const REASON_USAGE = "restore input cannot be used; correct the pinned fi
 // "is missing" producer error). It is one of the AVAILABILITY reasons another bucket in the 3-2-1 set could
 // remedy, so the replica fallback retries the next candidate on it (see isReplicaFallbackReason).
 export const REASON_OBJECT_MISSING = "object missing";
+
+// REASON_SEGMENT_MISSING is the reason for a restore pass whose EVERY failed record referenced a
+// content-addressed `seg/` object that is ABSENT from this destination, with no record altered. It is the
+// engine's counterpart of the offline reader's ExitDangling (downpipe cmd/downpipe/restore.go, DanglingOnly):
+// the run is signed and intact, some of its bytes are simply not in this bucket, and a 3-2-1 replica that
+// holds them can serve the restore. So it IS in the replica-fallback set.
+//
+// It is reachable ONLY through DanglingOnlyRestoreError, which a pass raises after it has read every record
+// in its DATA window and found nothing but absent segments (cf-config and media records are read apart from
+// that judgement; restore-plan.ts runDryRun, restore-apply.ts applyDataRecords). A single absent-segment error that has not been through that pass still classifies as
+// REASON_INTEGRITY, so a path that reads one record and stops (the drill, verify, attest) keeps the strict
+// answer. A pass that meets an ALTERED record stops at once with that finding, which is terminal: an altered
+// record anywhere in the window keeps the walk on this copy and reports integrity, exactly as the reader's
+// perRecordExit lets a real integrity failure win over any number of dangling ones.
+export const REASON_SEGMENT_MISSING = "segment objects missing at this destination";
+
+// DanglingOnlyRestoreError is the aggregate a restore pass raises when every record it could not verify
+// failed because its segment object was ABSENT (isDanglingSegmentFailure), and the pass read EVERY record in
+// its window to establish that. It carries the count only: no object key, no record name, nothing a customer
+// wrote. classifyRestoreFailure maps it, and only it, to REASON_SEGMENT_MISSING.
+export class DanglingOnlyRestoreError extends Error {
+  readonly absentRecords: number;
+  constructor(absentRecords: number) {
+    super(`${absentRecords} record(s) reference segment objects absent from this destination; no record read was altered`);
+    this.name = "DanglingOnlyRestoreError";
+    this.absentRecords = absentRecords;
+  }
+}
+
+// RecordFailureTally is the per-record failure bookkeeping a restore pass runs while it verifies its window.
+// It exists so the pass can compute the reader's dangling-only predicate instead of aborting on the first
+// failure. noteFailure() takes one caught failure and answers whether the pass must stop NOW: true for any failure
+// that is not an absent segment (an altered record, a failed hash, a fetch fault), false for an absent
+// segment, which the pass records and keeps reading past. verdict() then names what the pass reports:
+// undefined when nothing failed, the first non-absent failure when one was seen, else a
+// DanglingOnlyRestoreError over the absent count. Reading on after an absent segment writes nothing (the
+// passes that use it are read-only at that point), and it is the only way a later altered record is seen.
+export class RecordFailureTally {
+  private absent = 0;
+  private stopper: { e: unknown } | undefined;
+  noteFailure(e: unknown): boolean {
+    if (isDanglingSegmentFailure(e)) {
+      this.absent++;
+      return false;
+    }
+    if (this.stopper === undefined) this.stopper = { e };
+    return true;
+  }
+  get failed(): boolean {
+    return this.absent > 0 || this.stopper !== undefined;
+  }
+  verdict(): unknown {
+    if (this.stopper !== undefined) return this.stopper.e;
+    return this.absent > 0 ? new DanglingOnlyRestoreError(this.absent) : undefined;
+  }
+  // throwVerdict raises verdict() when there is one, so a pass that ends its window can finish in one line.
+  throwVerdict(): void {
+    const v = this.verdict();
+    if (v !== undefined) throw v;
+  }
+}
 
 // REASON_DESTINATION_ACCESS is the classifier reason for a destination read that reached the provider but
 // was refused or faulted with an HTTP status: a 403 (revoked/rotated credentials, denied bucket), a 5xx
@@ -158,6 +219,9 @@ export function destAccessReason(m: string): string {
 // A record-scope miss ("record not found in run") is likewise not in the set: the record is genuinely not in
 // this run, and a replica holds the same run, so retrying cannot help.
 //
+// It returns TRUE for REASON_SEGMENT_MISSING, which a pass reports only after reading every record in its
+// window and finding nothing but absent segments; a pass that met an altered record reports integrity.
+//
 // It returns TRUE for one reason that is not an archive-object availability fault:
 // REASON_FRESHNESS_UNVERIFIABLE, a freshness check that could not RUN here. See that constant for why the
 // "a replica holds the same signed run" ground does not reach it (the RUNLOG is written and signed per
@@ -170,6 +234,7 @@ export function isReplicaFallbackReason(reason: string | undefined): boolean {
   // cause to the operator must never change whether the 3-2-1 replica fallback fires.
   return (
     reason === REASON_OBJECT_MISSING ||
+    reason === REASON_SEGMENT_MISSING ||
     reason === REASON_DESTINATION_ACCESS ||
     reason.startsWith(`${REASON_DESTINATION_ACCESS} (`) ||
     reason === REASON_RECOVERY_CHECK ||
@@ -267,6 +332,9 @@ export function coarseRestoreTestReasonCode(reason: string | undefined): Restore
   // configuration, which is a different remedy. The fine reason string keeps the split for the operator.
   if (reason === REASON_USAGE) return "other";
   if (reason === REASON_OBJECT_MISSING) return "object-missing";
+  // An absent-segments-only pass is the same availability fault for the pack's coarse code; the fine reason
+  // string keeps the split for the operator, and no new closed code means no console change is owed.
+  if (reason === REASON_SEGMENT_MISSING) return "object-missing";
   if (reason === REASON_DESTINATION_ACCESS || reason.startsWith(`${REASON_DESTINATION_ACCESS} (`)) return "dest-access";
   if (reason === REASON_ORIGIN_REMOVED) return "origin-removed";
   if (reason === REASON_RECOVERY_CHECK) return "recovery-check";
@@ -300,6 +368,9 @@ export function coarseRestoreTestReasonCode(reason: string | undefined): Restore
 // test, so an integrity failure can never be mis-read as availability even if its message happens to contain
 // a substring like "status" or "missing".
 export function classifyRestoreFailure(e: unknown): string {
+  // The aggregate a pass raises after reading its whole window and finding ONLY absent segments. It is the
+  // single route to REASON_SEGMENT_MISSING; one absent-segment error on its own falls through to integrity.
+  if (e instanceof DanglingOnlyRestoreError) return REASON_SEGMENT_MISSING;
   const cat = integrityCategoryOf(e);
   // The typed category is the ONLY route to the fallback-eligible freshness reason. The keyword net further
   // down deliberately does not have one: an untyped throw whose message merely mentions the RUNLOG lands on
@@ -325,40 +396,19 @@ export function classifyRestoreFailure(e: unknown): string {
   // The anti-rollback freshness verifier firing (by message), also non-fallback.
   if (/RUNLOG|freshness|latest run|stale|rolled back|chain/.test(m)) return REASON_FRESHNESS;
   // INT-3: a missing SEGMENT object (the bulk content-addressed data of an otherwise-present, signed run)
-  // classifies as integrity, so it never falls through to a 3-2-1 replica. This net runs BEFORE the generic
+  // classifies as integrity when judged alone, so it does not fall through to a 3-2-1 replica. This net runs BEFORE the generic
   // is-missing/404 availability rule below so a `seg/` miss never lands on REASON_OBJECT_MISSING. (A missing
   // root.manifest.json or `run/<id>/manifest/...` shard stays REASON_OBJECT_MISSING and still falls through.)
   //
-  // THIS IS A KNOWN DIVERGENCE FROM THE OFFLINE READER, NOT A SETTLED POSITION, and the justification that
-  // used to sit here was a citation to reader behaviour that no longer exists. It read "exactly the
-  // completeness category a deleted shard already codes (ExitIncomplete on the CLI)" and concluded a deleted
-  // segment is tamper-equivalent. The reader landed ExitDangling (13) at downpipe@e86b003,
-  // "Stop telling an operator their data is corrupt when it is merely absent", on evidence: over one archive
-  // with its seg object DELETED and one with a byte of that object FLIPPED, `verify --deep` printed
-  // byte-identical verdicts and both exited 2. Its finding is that the two states have opposite remedies, and
-  // that telling an operator their data is corrupt when it is merely absent points them away from the replica
-  // that would have restored them.
-  //
-  // The second half of the old justification is stale too. It said this must be integrity so a deleted
-  // segment can "NEVER silently fall through to a 3-2-1 replica". A fallback here is no longer silent:
-  // withRunDestFallback records every refusal, stamps a RestoreDestFallback onto any result it did not get
-  // from the first choice, and threads the same fact into the signed receipt. Its own header says so in as
-  // many words. Neither of the two reasons written here still holds.
-  //
-  // WHAT ACTUALLY BLOCKS FOLLOWING THE READER, measured rather than assumed. The reader may return
-  // ExitDangling only when EVERY per-record failure was an absent segment (cmd/downpipe/restore.go,
-  // perRecordExit / DanglingOnly); one altered record alongside them returns 2 or 4, so a real integrity
-  // finding always wins. That predicate is sound there because the reader completes the pass and inspects
-  // every failure. This engine cannot compute it: restore-apply.ts's phase-1 verify loop and its write phase
-  // both `return { aborted: true }` on the FIRST failing record, and restore-plan.ts's dry run does the same,
-  // so a single error escapes to the one catch in restore.ts and classifyRestoreFailure sees exactly that one
-  // error. A run whose record 1 is absent and whose record 5 was altered aborts at record 1 and never reads
-  // record 5. Making this reason fallback-eligible TODAY would therefore serve that run from a replica with
-  // the tamper on this copy never looked at, which is worse than the wrong sentence it would fix.
-  //
-  // So the order of work is fixed: make the restore walk AGGREGATE per-record failures, so dangling-only is
-  // computable here, and only then split this reason. Splitting it first is unsafe, and leaving it
-  // unexplained is how the next reader concludes it was decided on purpose.
+  // ONE absent segment, judged alone, stays integrity. The restore passes that can do better do so before
+  // they reach here: restore-plan.ts runDryRun and restore-apply.ts applyDataRecords read EVERY record in
+  // their window through a RecordFailureTally, and raise DanglingOnlyRestoreError (REASON_SEGMENT_MISSING,
+  // fallback-eligible, matched at the top of this function) only when every failure was an absent segment.
+  // That is the offline reader's dangling-only predicate (cmd/downpipe/restore.go, perRecordExit /
+  // DanglingOnly, ExitDangling 13): an absent object and an altered one have opposite remedies, and one
+  // altered record alongside any number of absent ones is a finding that wins. A path that reads one record
+  // and stops cannot compute that predicate, so it gets the strict answer here, and an untyped message that
+  // merely names a missing `seg/` object is read the same strict way.
   if (/object seg\/\S+ is missing/.test(m)) return REASON_INTEGRITY;
   // True availability faults: only these fall through to a 3-2-1 replica.
   if (/is missing|status 404/.test(m)) return REASON_OBJECT_MISSING;

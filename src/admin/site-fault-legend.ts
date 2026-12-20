@@ -72,6 +72,24 @@ export const SITE_FAULT_LEGEND = {
     fixClass: "engine-defect",
     undermines: ["notify"],
   },
+  "admin.config-change-approve-body": {
+    subsystem: "admin-edge",
+    what: "A pending change was approved and answered 200 with a body the Worker could not read as a change record, so it could not tell whether a sign-in factor revoke or a passkey delete was applied and sent no credential-change notification. The body was returned to the caller unchanged.",
+    fixClass: "engine-defect",
+    undermines: ["notify"],
+  },
+  "admin.terminate-user-body": {
+    subsystem: "admin-edge",
+    what: "A terminate-user call answered 200 with a body the Worker could not read, so it could not tell whether Require Approver was on and may have sent no credential-change notification for the emergency session termination. The body was returned to the caller unchanged.",
+    fixClass: "engine-defect",
+    undermines: ["notify"],
+  },
+  "admin.terminate-all-body": {
+    subsystem: "admin-edge",
+    what: "A terminate-all call answered 200 with a body the Worker could not read, so it could not tell whether Require Approver was on and may have sent no credential-change notification for the emergency sign-out of every member. The body was returned to the caller unchanged.",
+    fixClass: "engine-defect",
+    undermines: ["notify"],
+  },
   "admin.member-invite-body": {
     subsystem: "admin-edge",
     what: "A role change answered 200 with a body that is not JSON, so the Worker could not check it for a member-only invite link. The body was returned to the caller unchanged.",
@@ -81,6 +99,26 @@ export const SITE_FAULT_LEGEND = {
   "notify.retention-armed-alone-alert": {
     subsystem: "notify",
     what: "A downpipe edit armed or widened the scheduled retention prune with no second approver, and the retention-armed-alone alert could not be routed. The edit stayed applied and its audit row was written.",
+    fixClass: "transient-platform",
+  },
+  "notify.alert-fallback-emailed": {
+    subsystem: "notify",
+    what: "A security alert could not read its notification channels from the scheduler, so it was emailed from the Worker to the fallback addresses. It is not in the notification history.",
+    fixClass: "transient-platform",
+  },
+  "notify.alert-fallback-unconfigured": {
+    subsystem: "notify",
+    what: "A security alert could not read its notification channels from the scheduler, and no fallback email could be sent because ALERT_FALLBACK_EMAIL_TO or engine email is not configured. The alert was not delivered.",
+    fixClass: "transient-platform",
+  },
+  "notify.alert-fallback-failed": {
+    subsystem: "notify",
+    what: "A security alert could not read its notification channels from the scheduler, and the fallback email send failed. The alert was not delivered.",
+    fixClass: "transient-platform",
+  },
+  "notify.alert-fallback-capped": {
+    subsystem: "notify",
+    what: "A security alert could not read its notification channels from the scheduler, and the fallback email cap (6 per 10 minutes per Worker isolate) was reached. The alert was not delivered.",
     fixClass: "transient-platform",
   },
   "notify.otlp-body-cancel": {

@@ -1,15 +1,15 @@
 {
-  "derivedAt": "2026-08-08T13:58:26.891Z",
-  "total": 66,
-  "cfConfigExcluded": 7,
-  "inScope": 59,
-  "proven": 33,
+  "derivedAt": "2026-11-13T13:27:41.989Z",
+  "total": 76,
+  "cfConfigExcluded": 8,
+  "inScope": 68,
+  "proven": 42,
   "results": [
     {
       "id": "reason:not the selected record",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 60,
+      "line": 80,
       "core": "not the selected record",
       "cfConfig": false,
       "types": [
@@ -22,10 +22,12 @@
         "images"
       ],
       "provers": [
+        "validate-restore-honesty.ts",
         "validate-restore.ts"
       ],
       "proven": true,
       "killedBy": [
+        "validate-restore-honesty.ts",
         "validate-restore.ts"
       ],
       "why": ""
@@ -34,7 +36,7 @@
       "id": "reason:excluded by selector",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 60,
+      "line": 80,
       "core": "excluded by selector",
       "cfConfig": false,
       "types": [
@@ -54,38 +56,10 @@
       "why": "every candidate validator stayed green with the promise mutated"
     },
     {
-      "id": "reason:restore out of band",
-      "kind": "reason",
-      "file": "src/admin/restore-plan.ts",
-      "line": 78,
-      "core": "restore out of band",
-      "cfConfig": false,
-      "types": [
-        "kv",
-        "r2",
-        "d1",
-        "secrets",
-        "workers",
-        "stream",
-        "images"
-      ],
-      "provers": [
-        "validate-restore-promises-by-type.ts",
-        "validate-restore.ts",
-        "validate-secrets-restore.ts"
-      ],
-      "proven": true,
-      "killedBy": [
-        "validate-restore.ts",
-        "validate-secrets-restore.ts"
-      ],
-      "why": ""
-    },
-    {
       "id": "guidance:write-only values (secrets / certificate key",
       "kind": "guidance",
       "file": "src/admin/restore-plan.ts",
-      "line": 114,
+      "line": 148,
       "core": "write-only values (secrets / certificate keys), re-provision them; the snapshot holds the rest",
       "cfConfig": false,
       "types": [
@@ -100,7 +74,7 @@
       "id": "guidance:re-create in dependency order (Access / load",
       "kind": "guidance",
       "file": "src/admin/restore-plan.ts",
-      "line": 116,
+      "line": 150,
       "core": "re-create in dependency order (Access / load balancers) from the snapshot",
       "cfConfig": false,
       "types": [
@@ -125,7 +99,7 @@
       "id": "guidance:this surface can re-apply in-console but is ",
       "kind": "guidance",
       "file": "src/admin/restore-plan.ts",
-      "line": 118,
+      "line": 152,
       "core": "this surface can re-apply in-console but is outside the approved surface list for this restore; widen the request and have it approved again, or replay it via the Cloudflare API from the verified snapshot",
       "cfConfig": false,
       "types": [
@@ -150,7 +124,7 @@
       "id": "guidance:supply an edit-scoped Cloudflare token under",
       "kind": "guidance",
       "file": "src/admin/restore-plan.ts",
-      "line": 120,
+      "line": 154,
       "core": "supply an edit-scoped Cloudflare token under Restore to re-apply this surface in-console, or replay it via the Cloudflare API from the verified snapshot",
       "cfConfig": false,
       "types": [
@@ -176,7 +150,7 @@
       "id": "guidance:replay via the Cloudflare API from the verif",
       "kind": "guidance",
       "file": "src/admin/restore-plan.ts",
-      "line": 121,
+      "line": 155,
       "core": "replay via the Cloudflare API from the verified snapshot",
       "cfConfig": false,
       "types": [
@@ -201,7 +175,7 @@
       "id": "reason:-byte in-account re-upload limit; re-upload ",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 153,
+      "line": 187,
       "core": "-byte in-account re-upload limit; re-upload from the verified bytes (the backup captured it in full)",
       "cfConfig": false,
       "types": [
@@ -223,10 +197,52 @@
       "why": ""
     },
     {
+      "id": "guidance:already passed, because this backup is older",
+      "kind": "guidance",
+      "file": "src/admin/restore-plan.ts",
+      "line": 247,
+      "core": "already passed, because this backup is older than the namespace's TTLs.",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [],
+      "proven": false,
+      "killedBy": [],
+      "why": "no validator carries this literal at all"
+    },
+    {
+      "id": "guidance:The receipt records the count.",
+      "kind": "guidance",
+      "file": "src/admin/restore-plan.ts",
+      "line": 275,
+      "core": "The receipt records the count.",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [],
+      "proven": false,
+      "killedBy": [],
+      "why": "no validator carries this literal at all"
+    },
+    {
       "id": "reason:the captured value is an incompleteness mark",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 306,
+      "line": 392,
       "core": "the captured value is an incompleteness marker (the object vanished or was skipped at capture), not real bytes; nothing to restore",
       "cfConfig": false,
       "types": [
@@ -246,7 +262,7 @@
       "id": "reason:D1 dump would not replay: malformed backup b",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 315,
+      "line": 401,
       "core": "D1 dump would not replay: malformed backup body",
       "cfConfig": false,
       "types": [
@@ -265,7 +281,7 @@
       "id": "reason:media file, the captured value was a marker ",
       "kind": "reason",
       "file": "src/admin/restore-plan.ts",
-      "line": 350,
+      "line": 450,
       "core": "media file, the captured value was a marker (capture had failed), not file bytes",
       "cfConfig": false,
       "types": [
@@ -282,10 +298,45 @@
       "why": ""
     },
     {
+      "id": "reason:(kv expirations)",
+      "kind": "reason",
+      "file": "src/admin/restore-plan.ts",
+      "line": 525,
+      "core": "(kv expirations)",
+      "cfConfig": false,
+      "types": [
+        "kv"
+      ],
+      "provers": [],
+      "proven": false,
+      "killedBy": [],
+      "why": "no validator carries this literal at all"
+    },
+    {
+      "id": "reason:partial restore: the target D1 may be incons",
+      "kind": "reason",
+      "file": "src/admin/restore-apply.ts",
+      "line": 175,
+      "core": "partial restore: the target D1 may be inconsistent; drop it and retry into a fresh database",
+      "cfConfig": false,
+      "types": [
+        "d1"
+      ],
+      "provers": [
+        "validate-restore-fault-evidence.ts",
+        "validate-restore.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-restore.ts"
+      ],
+      "why": ""
+    },
+    {
       "id": "reason:the object was written but could not be read",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 179,
+      "line": 228,
       "core": "the object was written but could not be read back to verify; recover it offline with the downpipe CLI",
       "cfConfig": false,
       "types": [
@@ -304,7 +355,7 @@
       "id": "cls:readback-failed",
       "kind": "cls",
       "file": "src/admin/restore-apply.ts",
-      "line": 179,
+      "line": 228,
       "core": "readback-failed",
       "cfConfig": false,
       "types": [
@@ -318,17 +369,20 @@
       ],
       "provers": [
         "validate-restore-fault-evidence.ts",
-        "validate-support-posture-gaps-2.ts"
+        "validate-support-posture-gaps-2.ts",
+        "validate-vocab-producers-pack.ts"
       ],
-      "proven": false,
-      "killedBy": [],
-      "why": "every candidate validator stayed green with the promise mutated"
+      "proven": true,
+      "killedBy": [
+        "validate-vocab-producers-pack.ts"
+      ],
+      "why": ""
     },
     {
       "id": "via:streamed-readback",
       "kind": "via",
       "file": "src/admin/restore-apply.ts",
-      "line": 180,
+      "line": 229,
       "core": "streamed-readback",
       "cfConfig": false,
       "types": [
@@ -355,7 +409,7 @@
       "id": "reason:the object was written but failed post-write",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 189,
+      "line": 238,
       "core": "the object was written but failed post-write readback verification; recover it offline with the downpipe CLI",
       "cfConfig": false,
       "types": [
@@ -374,7 +428,7 @@
       "id": "reason:the captured value is an incompleteness mark",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 218,
+      "line": 267,
       "core": "the captured value is an incompleteness marker (the object vanished or was skipped at capture), not real bytes; nothing written",
       "cfConfig": false,
       "types": [
@@ -389,30 +443,10 @@
       "why": "every candidate validator stayed green with the promise mutated"
     },
     {
-      "id": "guidance:partial restore: the target D1 may be incons",
-      "kind": "guidance",
-      "file": "src/admin/restore-apply.ts",
-      "line": 249,
-      "core": "partial restore: the target D1 may be inconsistent; drop it and retry into a fresh database",
-      "cfConfig": false,
-      "types": [
-        "d1"
-      ],
-      "provers": [
-        "validate-restore-fault-evidence.ts",
-        "validate-restore.ts"
-      ],
-      "proven": true,
-      "killedBy": [
-        "validate-restore.ts"
-      ],
-      "why": ""
-    },
-    {
       "id": "via:buffered-no-readback",
       "kind": "via",
       "file": "src/admin/restore-apply.ts",
-      "line": 272,
+      "line": 327,
       "core": "buffered-no-readback",
       "cfConfig": false,
       "types": [
@@ -441,7 +475,7 @@
       "id": "via:buffered-readback",
       "kind": "via",
       "file": "src/admin/restore-apply.ts",
-      "line": 280,
+      "line": 335,
       "core": "buffered-readback",
       "cfConfig": false,
       "types": [
@@ -471,7 +505,7 @@
       "id": "reason:zone-scoped surface(s) would be written ther",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 387,
+      "line": 444,
       "core": "zone-scoped surface(s) would be written there. Re-send with confirmDifferentZoneId set to the target zone id to proceed deliberately",
       "cfConfig": false,
       "types": [
@@ -492,7 +526,7 @@
       "id": "reason:integrity check failed",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 406,
+      "line": 463,
       "core": "integrity check failed",
       "cfConfig": false,
       "types": [
@@ -527,7 +561,7 @@
       "id": "guidance:the image was uploaded but failed post-uploa",
       "kind": "guidance",
       "file": "src/admin/restore-apply.ts",
-      "line": 528,
+      "line": 597,
       "core": "the image was uploaded but failed post-upload readback verification; recover it offline with the downpipe CLI",
       "cfConfig": false,
       "types": [
@@ -546,13 +580,14 @@
       "id": "guidance:the video was uploaded but its restored uid ",
       "kind": "guidance",
       "file": "src/admin/restore-apply.ts",
-      "line": 529,
+      "line": 598,
       "core": "the video was uploaded but its restored uid could not be confirmed; verify it in Cloudflare Stream or recover it offline with the downpipe CLI",
       "cfConfig": false,
       "types": [
         "stream"
       ],
       "provers": [
+        "validate-d1-restore.ts",
         "validate-restore-fault-evidence.ts",
         "validate-seal-dest-gap-evidence.ts"
       ],
@@ -564,7 +599,7 @@
       "id": "cls:media-upload",
       "kind": "cls",
       "file": "src/admin/restore-apply.ts",
-      "line": 530,
+      "line": 599,
       "core": "media-upload",
       "cfConfig": false,
       "types": [
@@ -572,17 +607,20 @@
         "images"
       ],
       "provers": [
-        "validate-support-posture-gaps-2.ts"
+        "validate-support-posture-gaps-2.ts",
+        "validate-vocab-producers-pack.ts"
       ],
-      "proven": false,
-      "killedBy": [],
-      "why": "every candidate validator stayed green with the promise mutated"
+      "proven": true,
+      "killedBy": [
+        "validate-vocab-producers-pack.ts"
+      ],
+      "why": ""
     },
     {
       "id": "reason:media re-upload failed:",
       "kind": "reason",
       "file": "src/admin/restore-apply.ts",
-      "line": 546,
+      "line": 615,
       "core": "media re-upload failed:",
       "cfConfig": false,
       "types": [
@@ -595,11 +633,38 @@
       "why": "no validator carries this literal at all"
     },
     {
-      "id": "guidance:; recover the full run offline with the down",
+      "id": "guidance:records, more than the in-account limit of",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 158,
-      "core": "; recover the full run offline with the downpipe CLI (it runs on your machine with no Worker limits), or run a bounded in-account restore with maxRecords <=",
+      "line": 222,
+      "core": "records, more than the in-account limit of",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [
+        "validate-d1-restore.ts",
+        "validate-restore.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-d1-restore.ts",
+        "validate-restore.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "guidance:recover the full run offline with the downpi",
+      "kind": "guidance",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 223,
+      "core": "recover the full run offline with the downpipe CLI (it runs on your machine with no Worker limits)",
       "cfConfig": false,
       "types": [
         "kv",
@@ -613,18 +678,87 @@
       "provers": [
         "validate-d1-restore.ts",
         "validate-restore-fault-evidence.ts",
+        "validate-restore.ts",
         "validate-seal-dest-gap-evidence.ts"
       ],
-      "proven": false,
-      "killedBy": [],
-      "why": "every candidate validator stayed green with the promise mutated"
+      "proven": true,
+      "killedBy": [
+        "validate-d1-restore.ts"
+      ],
+      "why": ""
     },
     {
-      "id": "guidance:record(s) beyond maxRecords were not restore",
+      "id": "guidance:; a D1 table selection is applied in one req",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 268,
-      "core": "record(s) beyond maxRecords were not restored; re-run with a higher maxRecords or recover the full run offline",
+      "line": 225,
+      "core": "; a D1 table selection is applied in one request into a fresh target, and include prefixes do not apply to it, so it cannot be split across requests:",
+      "cfConfig": false,
+      "types": [
+        "d1"
+      ],
+      "provers": [
+        "validate-d1-restore.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-d1-restore.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "guidance:Keep each D1 database whole in one request.",
+      "kind": "guidance",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 230,
+      "core": "Keep each D1 database whole in one request.",
+      "cfConfig": false,
+      "types": [
+        "d1"
+      ],
+      "provers": [
+        "validate-restore-fault-evidence.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-restore-fault-evidence.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "guidance:, or split it with include prefixes into req",
+      "kind": "guidance",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 231,
+      "core": ", or split it with include prefixes into requests of at most",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [
+        "validate-d1-restore.ts",
+        "validate-restore-fault-evidence.ts",
+        "validate-restore.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-restore-fault-evidence.ts",
+        "validate-restore.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "guidance:, so re-run without Max records, or recover ",
+      "kind": "guidance",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 350,
+      "core": ", so re-run without Max records, or recover the full run offline",
       "cfConfig": false,
       "types": [
         "kv",
@@ -646,10 +780,63 @@
       "why": ""
     },
     {
+      "id": "guidance:record(s) beyond Max records were not restor",
+      "kind": "guidance",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 352,
+      "core": "record(s) beyond Max records were not restored. A window always starts at the first record in scope, so a larger Max records reaches more records only up to the in-account limit of",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [
+        "validate-d1-restore.ts",
+        "validate-restore.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-restore.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "refusal:is not present in the environment",
+      "kind": "refusal",
+      "file": "src/admin/restore-sinks.ts",
+      "line": 377,
+      "core": "is not present in the environment",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [
+        "validate-restore-target-binding-shape.ts",
+        "validate-seal-config-pressure.ts",
+        "validate-worker-adapter.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-restore-target-binding-shape.ts"
+      ],
+      "why": ""
+    },
+    {
       "id": "guidance:re-create the bindings + secrets from the ve",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 300,
+      "line": 415,
       "core": "re-create the bindings + secrets from the verified settings snapshot (secret VALUES were never captured, the checklist lists their names/types to re-provision)",
       "cfConfig": false,
       "types": [
@@ -670,7 +857,7 @@
       "id": "guidance:a version inventory only, informational; re-",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 302,
+      "line": 417,
       "core": "a version inventory only, informational; re-deploy from the script content record",
       "cfConfig": false,
       "types": [
@@ -695,7 +882,7 @@
       "id": "guidance:re-create the cron triggers from the verifie",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 304,
+      "line": 419,
       "core": "re-create the cron triggers from the verified schedules snapshot (each entry's cron expression), so the re-deployed Worker keeps its schedule",
       "cfConfig": false,
       "types": [
@@ -722,7 +909,7 @@
       "id": "guidance:re-deploy the script code from the verified ",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 305,
+      "line": 420,
       "core": "re-deploy the script code from the verified content snapshot (wrangler deploy / the Workers API), then apply its settings record",
       "cfConfig": false,
       "types": [
@@ -751,7 +938,7 @@
       "id": "guidance:Workers script,",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 306,
+      "line": 421,
       "core": "Workers script,",
       "cfConfig": false,
       "types": [
@@ -766,7 +953,7 @@
       "id": "guidance:Artifact Registry blob, re-push the reposito",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 315,
+      "line": 430,
       "core": "Artifact Registry blob, re-push the repository via git (the verified blob is surfaced); a git push is not a REST upload, so it is not auto-restored",
       "cfConfig": false,
       "types": [
@@ -787,7 +974,7 @@
       "id": "guidance:Artifact Registry inventory, re-create the n",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 316,
+      "line": 431,
       "core": "Artifact Registry inventory, re-create the namespace/repository from the verified snapshot, then git push",
       "cfConfig": false,
       "types": [
@@ -808,7 +995,7 @@
       "id": "guidance:media file, captured but not re-uploaded (th",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 322,
+      "line": 437,
       "core": "media file, captured but not re-uploaded (the value was a capture marker, not file bytes)",
       "cfConfig": false,
       "types": [
@@ -828,7 +1015,7 @@
       "id": "guidance:file, supply an edit-scoped Cloudflare token",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 323,
+      "line": 438,
       "core": "file, supply an edit-scoped Cloudflare token under Restore to re-upload it in-account (images keep their id; a video gets a new uid), or re-upload from the verified bytes",
       "cfConfig": false,
       "types": [
@@ -848,7 +1035,7 @@
       "id": "guidance:inventory/metadata, informational; re-create",
       "kind": "guidance",
       "file": "src/admin/restore-sinks.ts",
-      "line": 326,
+      "line": 441,
       "core": "inventory/metadata, informational; re-create from the verified snapshot",
       "cfConfig": false,
       "types": [
@@ -869,7 +1056,7 @@
       "id": "refusal:unsupported sink for sourceType",
       "kind": "refusal",
       "file": "src/admin/restore-sinks.ts",
-      "line": 343,
+      "line": 458,
       "core": "unsupported sink for sourceType",
       "cfConfig": false,
       "types": [
@@ -891,34 +1078,10 @@
       "why": ""
     },
     {
-      "id": "refusal:is not present in the environment",
-      "kind": "refusal",
-      "file": "src/admin/restore-sinks.ts",
-      "line": 350,
-      "core": "is not present in the environment",
-      "cfConfig": false,
-      "types": [
-        "kv",
-        "r2",
-        "d1",
-        "secrets",
-        "workers",
-        "stream",
-        "images"
-      ],
-      "provers": [
-        "validate-seal-config-pressure.ts",
-        "validate-worker-adapter.ts"
-      ],
-      "proven": false,
-      "killedBy": [],
-      "why": "every candidate validator stayed green with the promise mutated"
-    },
-    {
       "id": "reason:record failed its integrity check",
       "kind": "reason",
       "file": "src/admin/restore-verify.ts",
-      "line": 117,
+      "line": 119,
       "core": "record failed its integrity check",
       "cfConfig": false,
       "types": [
@@ -941,7 +1104,7 @@
       "id": "refusal:KV does not support streamed values; KV valu",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 152,
+      "line": 215,
       "core": "KV does not support streamed values; KV values are bounded",
       "cfConfig": false,
       "types": [
@@ -956,7 +1119,7 @@
       "id": "refusal:is too large for the in-account path; recove",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 204,
+      "line": 267,
       "core": "is too large for the in-account path; recover it offline with the downpipe CLI (it is chained across segments and fully recoverable there)",
       "cfConfig": false,
       "types": [
@@ -969,6 +1132,7 @@
         "images"
       ],
       "provers": [
+        "validate-d1-restore.ts",
         "validate-restore-fault-evidence.ts",
         "validate-seal-dest-gap-evidence.ts"
       ],
@@ -980,7 +1144,7 @@
       "id": "refusal:was absent on read-back (the bucket accepted",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 246,
+      "line": 316,
       "core": "was absent on read-back (the bucket accepted the write and does not hold it)",
       "cfConfig": false,
       "types": [
@@ -997,7 +1161,7 @@
       "id": "refusal:carried no body on read-back (the store retu",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 247,
+      "line": 317,
       "core": "carried no body on read-back (the store returned a bodyless object)",
       "cfConfig": false,
       "types": [
@@ -1014,7 +1178,7 @@
       "id": "refusal:no restore sink bound for secret",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 313,
+      "line": 384,
       "core": "no restore sink bound for secret",
       "cfConfig": false,
       "types": [
@@ -1029,13 +1193,14 @@
       "id": "refusal:has no runtime write path; restore it out of",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 316,
+      "line": 387,
       "core": "has no runtime write path; restore it out of band (Secrets Store bindings are read-only at runtime)",
       "cfConfig": false,
       "types": [
         "secrets"
       ],
       "provers": [
+        "validate-restore-promise-gaps.ts",
         "validate-seal-dest-gap-evidence.ts",
         "validate-secrets-restore.ts"
       ],
@@ -1049,7 +1214,7 @@
       "id": "refusal:secrets are restored whole, not streamed",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 324,
+      "line": 395,
       "core": "secrets are restored whole, not streamed",
       "cfConfig": false,
       "types": [
@@ -1068,7 +1233,7 @@
       "id": "refusal:target-not-empty",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 517,
+      "line": 588,
       "core": "target-not-empty",
       "cfConfig": false,
       "types": [
@@ -1094,7 +1259,7 @@
       "id": "refusal:D1 backups are restored whole, not streamed",
       "kind": "refusal",
       "file": "src/dest/restore-sink.ts",
-      "line": 574,
+      "line": 645,
       "core": "D1 backups are restored whole, not streamed",
       "cfConfig": false,
       "types": [
@@ -1111,7 +1276,7 @@
       "id": "via:media-image-readback",
       "kind": "via",
       "file": "src/admin/media-restore.ts",
-      "line": 55,
+      "line": 57,
       "core": "media-image-readback",
       "cfConfig": false,
       "types": [
@@ -1119,8 +1284,10 @@
       ],
       "provers": [
         "validate-media-restore-readback.ts",
+        "validate-media-restore-type-check.ts",
         "validate-media-restore.ts",
         "validate-restore-cross-account.ts",
+        "validate-restore-promise-gaps.ts",
         "validate-restore-promises-by-type.ts",
         "validate-restore.ts"
       ],
@@ -1134,7 +1301,7 @@
       "id": "fault-class:over-size-cap",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 81,
+      "line": 83,
       "core": "over-size-cap",
       "cfConfig": false,
       "types": [
@@ -1159,7 +1326,7 @@
       "id": "fault-class:conflict-different-bytes",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 82,
+      "line": 84,
       "core": "conflict-different-bytes",
       "cfConfig": false,
       "types": [
@@ -1184,7 +1351,7 @@
       "id": "fault-class:conflict-unreadable",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 83,
+      "line": 85,
       "core": "conflict-unreadable",
       "cfConfig": false,
       "types": [
@@ -1209,7 +1376,7 @@
       "id": "fault-class:upload-failed",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 84,
+      "line": 86,
       "core": "upload-failed",
       "cfConfig": false,
       "types": [
@@ -1233,7 +1400,7 @@
       "id": "fault-class:readback-unreadable",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 85,
+      "line": 87,
       "core": "readback-unreadable",
       "cfConfig": false,
       "types": [
@@ -1254,7 +1421,7 @@
       "id": "fault-class:readback-mismatch",
       "kind": "fault-class",
       "file": "src/admin/media-restore.ts",
-      "line": 86,
+      "line": 88,
       "core": "readback-mismatch",
       "cfConfig": false,
       "types": [
@@ -1268,6 +1435,7 @@
       ],
       "provers": [
         "validate-restore-fault-evidence.ts",
+        "validate-secrets-restore.ts",
         "validate-support.ts"
       ],
       "proven": false,
@@ -1275,10 +1443,52 @@
       "why": "every candidate validator stayed green with the promise mutated"
     },
     {
+      "id": "fault-class:type-mismatch",
+      "kind": "fault-class",
+      "file": "src/admin/media-restore.ts",
+      "line": 89,
+      "core": "type-mismatch",
+      "cfConfig": false,
+      "types": [
+        "kv",
+        "r2",
+        "d1",
+        "secrets",
+        "workers",
+        "stream",
+        "images"
+      ],
+      "provers": [
+        "validate-media-restore-type-check.ts",
+        "validate-roster-reattach.ts",
+        "validate-vocab-producers-pack.ts"
+      ],
+      "proven": true,
+      "killedBy": [
+        "validate-media-restore-type-check.ts"
+      ],
+      "why": ""
+    },
+    {
+      "id": "guidance:video/x-msvideo",
+      "kind": "guidance",
+      "file": "src/admin/media-restore.ts",
+      "line": 204,
+      "core": "video/x-msvideo",
+      "cfConfig": false,
+      "types": [
+        "stream"
+      ],
+      "provers": [],
+      "proven": false,
+      "killedBy": [],
+      "why": "no validator carries this literal at all"
+    },
+    {
       "id": "refusal:video exceeds the 200 MB direct-upload limit",
       "kind": "refusal",
       "file": "src/admin/media-restore.ts",
-      "line": 281,
+      "line": 386,
       "core": "video exceeds the 200 MB direct-upload limit; use the resumable (tus) path",
       "cfConfig": false,
       "types": [
@@ -1293,7 +1503,7 @@
       "id": "via:media-stream-exists",
       "kind": "via",
       "file": "src/admin/media-restore.ts",
-      "line": 305,
+      "line": 410,
       "core": "media-stream-exists",
       "cfConfig": false,
       "types": [
@@ -1301,8 +1511,10 @@
       ],
       "provers": [
         "validate-media-restore-readback.ts",
+        "validate-media-restore-type-check.ts",
         "validate-media-restore.ts",
         "validate-restore-cross-account.ts",
+        "validate-restore-promise-gaps.ts",
         "validate-restore-promises-by-type.ts",
         "validate-restore.ts"
       ],

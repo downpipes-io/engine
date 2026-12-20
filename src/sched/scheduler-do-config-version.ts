@@ -440,12 +440,15 @@ export function ConfigVersionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // digest check at version 1 and read as tampered for ever. The two secrets have opposite lifetimes, so
     // they live in two records.
     //
-    // ADOPTION RE-SIGNS NOTHING. An account with no history key yet has versions whose digests were computed
-    // under the CURRENT session key bytes, so on first use this copies those exact bytes. Every stored digest
-    // keeps verifying and no version is rewritten. The session key is read from storage and never through
-    // sessionSigningKey(), which would generate and persist a fresh key that no stored digest was computed
-    // under. terminateAllSessions calls this BEFORE it deletes the session key, so an interruption between the
-    // two can only mean the sign-out did not happen. A cold account with no session key adopts a fresh one.
+    // The key is a fresh CSPRNG key, so one leaked secret cannot forge both session tokens and history
+    // digests. A present, valid record is returned as stored and never rewritten, including a record that
+    // holds a copy of the session key bytes: its digests keep verifying.
+    // ONE STATE KEEPS THE COPY. Versions written before any history key was stored were signed under the
+    // session key bytes. When there is no history key record, a stored chain or head anchor exists and a valid
+    // session key record exists, the key stored is a copy of those bytes, so every stored digest keeps
+    // verifying. The session key is read from storage and never through sessionSigningKey(), which would
+    // generate a key no stored digest was signed under. Every other state (a fresh install, or a chain with no
+    // session key to copy) draws a CSPRNG key.
     async configHistorySigningKey(): Promise<Uint8Array> {
       const minBytes = 32; // the session signing key's length
       const fromRecord = (rec: { key?: unknown } | undefined): Uint8Array | null => {
@@ -458,14 +461,17 @@ export function ConfigVersionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       };
       const existing = fromRecord(await this.state.storage.get<{ key: string; createdAt: string }>(CONFIG_HISTORY_SIGNING_KEY_KEY));
       if (existing !== null) return existing;
-      // The bytes to adopt are read BEFORE the gate: sessionSigningKey() takes the same gate, and a cold account
-      // (no session key at all) gets its fresh bytes from it, so no second source of randomness is needed here.
-      const source = fromRecord(await this.state.storage.get<{ key: string; createdAt?: string }>(PASSKEY_SESSION_KEY_KEY)) ?? (await this.sessionSigningKey());
+      // Generate inside the gate so two concurrent first callers cannot each store a different key. The
+      // re-read below makes the first writer win. The length is the same minimum the validity check uses,
+      // so a key written here always passes that check on the next read.
       return this.blockConcurrencyWhile(async () => {
         const reread = fromRecord(await this.state.storage.get<{ key: string; createdAt: string }>(CONFIG_HISTORY_SIGNING_KEY_KEY));
         if (reread !== null) return reread;
-        await this.state.storage.put(CONFIG_HISTORY_SIGNING_KEY_KEY, { key: b64urlEncode(source), createdAt: nowMillisISO() });
-        return source;
+        const hasChain = (await this.state.storage.list({ prefix: CONFIG_HISTORY_PREFIX, limit: 1 })).size > 0 || (await this.state.storage.get(CONFIG_HISTORY_HEAD_KEY)) !== undefined;
+        const legacy = hasChain ? fromRecord(await this.state.storage.get<{ key: string; createdAt?: string }>(PASSKEY_SESSION_KEY_KEY)) : null;
+        const chosen = legacy ?? crypto.getRandomValues(new Uint8Array(minBytes));
+        await this.state.storage.put(CONFIG_HISTORY_SIGNING_KEY_KEY, { key: b64urlEncode(chosen), createdAt: nowMillisISO() });
+        return chosen;
       });
     }
   };

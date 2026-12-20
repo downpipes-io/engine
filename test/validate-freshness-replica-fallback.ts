@@ -66,6 +66,7 @@ import {
   REASON_FRESHNESS,
   REASON_FRESHNESS_UNVERIFIABLE,
   REASON_INTEGRITY,
+  REASON_SEGMENT_MISSING,
 } from "../src/restore-reasons.ts";
 import { MemoryDestination } from "./memdest.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -350,11 +351,33 @@ async function main(): Promise<void> {
     ok("and neither does its receipt, so a receipt with no walk canonicalises without the field", clean.receipt !== undefined && clean.receipt.destFallback === undefined);
     ok("a first-choice receipt digest differs from the replica-served one for the same run", clean.receipt?.receiptSha384 !== fallbackReceiptDigest);
 
-    // 7b. An INTEGRITY fault on the primary is still terminal: a replica holds the SAME signed run, so reading
-    // it could only mask the corruption. The walk must stop where it found it.
-    const corrupt = await destFrom(objs);
+    // 7b. A segment that is ABSENT from the primary, with every other record intact, is an availability fault:
+    // the run is signed and whole, some of its bytes are simply not in this bucket. The dry run reads every
+    // record, finds only absent segments, and reports REASON_SEGMENT_MISSING, so the walk goes on to the replica
+    // and says so.
+    const gone = await destFrom(objs);
     const segKey = [...objs.keys()].find((k) => k.startsWith("seg/"))!;
-    await corrupt.delete(segKey);
+    await gone.delete(segKey);
+    const goneById: Record<string, MemoryDestination> = { primary: gone, replica };
+    const goneAttempts: string[] = [];
+    const served = (await withRunDestFallback(NO_ENV, schedulerStub(["primary", "replica"]), RUN_ID, undefined, async (cfg, destFallback) => {
+      const which = cfg?.bucket ?? "primary";
+      goneAttempts.push(which);
+      return (await runRestore(envFor(goneById[which]!), { runId: RUN_ID, confirm: false }, null, { ...(destFallback !== undefined ? { destFallback } : {}) })) as RestoreResult;
+    })) as RestoreResult;
+    ok("a deleted segment on the primary falls to the replica, which serves the restore", served.ok === true && goneAttempts.join(",") === "primary,replica");
+    ok("the walk names the primary as the destination that refused, for the segment-missing reason", served.destFallback?.refused[0]?.destinationId === "primary" && served.destFallback?.refused[0]?.reason === REASON_SEGMENT_MISSING);
+
+    // 7c. An ALTERED segment on the primary is still terminal, whether or not another segment is absent: a
+    // replica holds the SAME signed run, so reading it could only mask the corruption. The walk must stop where
+    // it found it, and it records no walk.
+    const segKeys = [...objs.keys()].filter((k) => k.startsWith("seg/"));
+    const alteredObjs = new Map(objs);
+    const flipped = new Uint8Array(alteredObjs.get(segKeys[1]!)!);
+    flipped[Math.min(flipped.length - 1, 25)] = flipped[Math.min(flipped.length - 1, 25)]! ^ 0xff;
+    alteredObjs.set(segKeys[1]!, flipped);
+    const corrupt = await destFrom(alteredObjs);
+    await corrupt.delete(segKeys[0]!);
     const corruptById: Record<string, MemoryDestination> = { primary: corrupt, replica };
     const tampAttempts: string[] = [];
     const tampered = (await withRunDestFallback(NO_ENV, schedulerStub(["primary", "replica"]), RUN_ID, undefined, async (cfg, destFallback) => {
@@ -362,7 +385,7 @@ async function main(): Promise<void> {
       tampAttempts.push(which);
       return (await runRestore(envFor(corruptById[which]!), { runId: RUN_ID, confirm: false }, null, { ...(destFallback !== undefined ? { destFallback } : {}) })) as RestoreResult;
     })) as RestoreResult;
-    ok("a deleted segment on the primary reports the non-fallback integrity reason", tampered.ok === false && tampered.reason === REASON_INTEGRITY);
+    ok("an altered segment beside an absent one reports the non-fallback integrity reason", tampered.ok === false && tampered.reason === REASON_INTEGRITY);
     ok("and the walk STOPS there: the replica is never read", tampAttempts.join(",") === "primary");
     ok("a terminal first-choice refusal records no walk", tampered.destFallback === undefined);
   }

@@ -609,9 +609,9 @@ export const STEPUP_SUBS: ReadonlySet<string> = new Set([
 // `purpose` is the one named exception to the DO's method-aware check: "enrol-passkey" lets a
 // fresh OIDC/SAML session satisfy the gate on the passkey self-add route only, because an SSO member with no
 // passkey yet has nothing to assert with. Every other caller omits it and an IdP session must assert a passkey.
-export async function requireStepUp(req: Request, scheduler: DurableObjectStub, actor: AuthMethod | { method: AuthMethod; authIat?: number }, runtime?: KeepAlive, purpose?: "enrol-passkey" | "end-own-session"): Promise<Response | null> {
+export async function requireStepUp(req: Request, scheduler: DurableObjectStub, actor: AuthMethod | { method: AuthMethod; authIat?: number; viaCookie?: true }, runtime?: KeepAlive, purpose?: "enrol-passkey" | "end-own-session"): Promise<Response | null> {
   const method = typeof actor === "string" ? actor : actor.method;
-  if (method === "token") return null;
+  if (method === "token" && !(typeof actor !== "string" && actor.viaCookie === true)) return null; // the bare bearer only; an exchanged cookie session is judged by the DO
   if (method === "access") {
     const authIat = typeof actor === "string" ? undefined : actor.authIat;
     if (typeof authIat === "number" && Number.isFinite(authIat) && Date.now() - authIat * 1000 < STEPUP_FRESH_MS) return null;

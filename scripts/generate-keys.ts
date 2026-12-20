@@ -44,7 +44,7 @@
 //
 // The engine never sees identity.key. There is no upload path for it anywhere.
 
-import { mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { webcrypto } from "node:crypto";
 import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
@@ -294,6 +294,18 @@ ENVIRONMENT RECOVERY (rebuild the setup, not just the data)
   identity providers by hand. Downpipes from a different account arrive disabled
   until you re-point each source.
 `;
+
+  // Never overwrite a key kit that is already here. identity.key is the only copy of the break-glass private
+  // key; replacing it strands every archive sealed to the old one. There is no force flag: move the old
+  // folder somewhere safe first if you really mean to start again.
+  const kitFiles = ["identity.key", "recovery-sheet.txt", "recipient.pub", "signer.pub"];
+  const existing = kitFiles.filter((f) => existsSync(join(outDir, f)));
+  if (existing.length > 0) {
+    console.error(`refusing: ${outDir} already holds ${existing.join(", ")}. Nothing was written.`);
+    console.error("These files may be the only copy of this engine's break-glass key. Move that folder somewhere safe,");
+    console.error("or pick a different output folder, then run this again.");
+    process.exit(2);
+  }
 
   mkdirSync(outDir, { recursive: true });
   const staging = join(outDir, ".staging");

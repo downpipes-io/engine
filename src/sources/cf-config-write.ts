@@ -1,5 +1,5 @@
 // The diff-driven restore WRITE specs for the cf-config source surface registry (cf-config-surfaces.ts).
-// zone-settings restores by PATCHing each changed setting; the other high-value IDEMPOTENT surfaces are
+// The high-value IDEMPOTENT surfaces written back here are
 // LISTS of items (DNS records, page rules, firewall access rules, ruleset rules), so their diff-driven
 // restore is the SAME shape one level up (read current live, match to the snapshot by a stable identity,
 // apply only the differences). writeList is the shared engine; the per-surface specs (writeDns, etc.) are
@@ -14,7 +14,7 @@ import { classifyCfWriteSkip } from "./cf-config-fault.ts";
 import { asJson, type ConfigChange, isPlainObject, jsonEqual, naturalKey, stripStamped } from "./cf-config-shared.ts";
 
 // LIST WRITE-BACK -----------------------------------------------------------------------
-// zone-settings restores by PATCHing each changed setting. The other high-value IDEMPOTENT surfaces
+// The high-value IDEMPOTENT surfaces written back here
 // are LISTS of items (DNS records, page rules, firewall access rules, ruleset rules), so their
 // diff-driven restore is the SAME shape, one level up: read the CURRENT live list, match items to
 // the snapshot by a STABLE identity, and apply only the differences,

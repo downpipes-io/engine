@@ -15,7 +15,7 @@ import { type MediaUploader, MEDIA_UPLOAD_MAX } from "../src/admin/media-restore
 import { vanishedMarkerValue } from "../src/seal/marker.ts";
 import { encodeD1Backup, D1_BACKUP_FORMAT } from "../src/sources/d1-format.ts";
 import { resolveCfConfigSurfaces, restorePlanHash } from "../src/admin/approvals.ts";
-import { SECRETS_OUT_OF_BAND_REASON } from "../src/admin/restore-sinks.ts";
+import { SECRETS_OUT_OF_BAND_REASON, windowSkippedReason } from "../src/admin/restore-sinks.ts";
 import { CF_CONFIG_SURFACES } from "../src/sources/cf-config-surfaces.ts";
 import { PROVEN_WRITE_SURFACES } from "../src/sources/cf-config-write-generated.ts";
 
@@ -309,6 +309,86 @@ async function proofOversizeRefused(fx: Fixture): Promise<void> {
   }
 }
 
+// ---- PROOF 2c: a 1,000-record scope is restored in-account by splitting it with include prefixes. The
+// refusal names the true count, a maxRecords window always starts at the first record in scope (it never
+// reaches past the ceiling), and ten include requests of 100 records restore every record exactly once. ----
+async function proofSplitByIncludePrefix(fx: Fixture): Promise<void> {
+  const { baseEnv, signer, breakGlass, op } = fx;
+  const SPLIT_RUN = "01ARZ3NDEKTSV4RRFFQ69G5FD4";
+  const TOTAL = 1000;
+  // One further record is an incompleteness marker (a key that vanished at capture). It counts toward the
+  // refusal count (1,001) and is listed as skipped, never planned, so the planned writes sum to the count LESS it.
+  const MARKER_NAME = "user:0999-gone";
+  const COUNT = TOTAL + 1;
+  const keyRecords = Array.from({ length: TOTAL }, (_, i) => ({ sourceType: "kv" as const, name: `user:${String(i).padStart(4, "0")}`, value: utf8(`value-${i}`), namespace: NS }));
+  const records = [...keyRecords, { sourceType: "kv" as const, name: MARKER_NAME, value: vanishedMarkerValue(), namespace: NS, incompleteMarker: "_vanished" as const }];
+  const archive = await buildArchive({
+    downpipeId: "dp_restore", downpipeName: "restore", cadence: "3600s", runId: SPLIT_RUN,
+    master: rand(32), recipients: [breakGlass.entry, op.entry], signer, records,
+    windowStart: "2026-06-07T00:00:00.000Z", windowEnd: "2026-06-07T00:00:01.000Z", createdAt: "2026-06-07T00:00:01.000Z",
+    runlogIndex: 1, prevRunId: null, randomNonce: () => rand(16), randomSalt: () => rand(16),
+  });
+  const splitR2 = new MockR2();
+  installArchive(splitR2, archive);
+  const envFor = (kv: MockKV): Env => ({ ...baseEnv(), DEST_R2: splitR2 as unknown as R2Bucket, [`KV_${NS}`]: kv as unknown as KVNamespace } as unknown as Env);
+
+  // The refusal names the whole scope, offers the split, and states the maxRecords bound exactly.
+  const refusedKV = new MockKV();
+  const refused = (await runRestore(envFor(refusedKV), { runId: SPLIT_RUN })) as RestorePlan;
+  ok("the 1,001-record dry-run (1,000 keys and one marker) is refused and names 1001 records", refused.ok === false && typeof refused.reason === "string" && refused.reason.includes("covers 1001 records"));
+  ok("the refusal pins the count against plannedWrites: a refused plan plans 0", refused.plannedWrites === 0);
+  ok("the refusal offers include prefixes and states the first-records bound", /include prefixes into requests of at most 200 records/.test(refused.reason ?? "") && /A request with Max records of 200 or fewer restores only its first records in scope/.test(refused.reason ?? "") && !/maxRecords/.test(refused.reason ?? ""));
+
+  // maxRecords 200 restores the FIRST 200 records only; the marker says a window starts at the first record.
+  const windowKV = new MockKV();
+  const windowed = (await runRestore(envFor(windowKV), { runId: SPLIT_RUN, confirm: true, maxRecords: 200 })) as RestoreResult;
+  ok("maxRecords 200 restores 200 records with outOfWindow 801", windowed.ok === true && windowed.recordsRestored === 200 && windowed.outOfWindow === 801 && windowed.complete === false);
+  ok("the windowed names are exactly the first 200 in scope", windowKV.store.size === 200 && windowKV.store.has("user:0000") && windowKV.store.has("user:0199") && !windowKV.store.has("user:0200"));
+  const marker = (windowed.skipped ?? []).find((s) => s.name === "(window)");
+  ok("the marker carries the exact include-prefix advice for a scope over the limit", marker !== undefined && marker.reason === windowSkippedReason(801, 0, COUNT, 200) && /Split the restore with include prefixes that each select at most 200 records/.test(marker.reason) && /a larger Max records reaches more records only up to the in-account limit of 200/.test(marker.reason) && !/maxRecords/.test(marker.reason));
+
+  // Ten include requests of 100 records each: each dry run is complete, each apply restores its 100.
+  const splitKV = new MockKV();
+  let sumPlanned = 0;
+  let sumRestored = 0;
+  let everyClean = true;
+  let sumMarkers = 0;
+  for (let d = 0; d < 10; d++) {
+    const include = [`user:0${d}`];
+    const dry = (await runRestore(envFor(splitKV), { runId: SPLIT_RUN, include })) as RestorePlan;
+    const dryClean = dry.ok === true && dry.complete === true && dry.windowed === false && dry.plannedWrites === 100 && (dry.configChanges ?? []).length === 0 && (dry.mediaPlanned ?? []).length === 0;
+    const apply = (await runRestore(envFor(splitKV), { runId: SPLIT_RUN, confirm: true, include })) as RestoreResult;
+    const applyClean = apply.ok === true && apply.complete === true && apply.failures.length === 0 && apply.recordsRestored === 100;
+    if (!dryClean || !applyClean) everyClean = false;
+    sumPlanned += dry.plannedWrites;
+    sumRestored += apply.recordsRestored;
+    sumMarkers += (dry.skipped ?? []).filter((s) => s.name === MARKER_NAME && /incompleteness marker/.test(s.reason)).length;
+  }
+  ok("each of the 10 include requests is ok, complete, with no failures and 100 records", everyClean);
+  ok("the marker record is listed as skipped in exactly one request and never planned", sumMarkers === 1);
+  ok("the planned writes sum to the refusal count LESS the marker records, and the restored records sum to it", sumPlanned === COUNT - sumMarkers && sumPlanned === TOTAL && sumRestored === TOTAL);
+  let namesAndBytes = splitKV.store.size === TOTAL && splitKV.putCount === TOTAL;
+  for (let i = 0; i < TOTAL && namesAndBytes; i++) {
+    const got = splitKV.store.get(`user:${String(i).padStart(4, "0")}`);
+    if (!got || new TextDecoder().decode(got) !== `value-${i}`) namesAndBytes = false;
+  }
+  ok("the sink holds all 1,000 names exactly once, each byte-exact", namesAndBytes);
+
+  // The final request excluding every prefix plans nothing and writes nothing.
+  const exclude = Array.from({ length: 10 }, (_, d) => `user:0${d}`);
+  const emptyKV = new MockKV();
+  const emptyDry = (await runRestore(envFor(emptyKV), { runId: SPLIT_RUN, exclude })) as RestorePlan;
+  ok("a dry run excluding every prefix plans 0 and is ok and complete", emptyDry.ok === true && emptyDry.complete === true && emptyDry.plannedWrites === 0 && (emptyDry.configChanges ?? []).length === 0 && (emptyDry.mediaPlanned ?? []).length === 0);
+  const emptyApply = (await runRestore(envFor(emptyKV), { runId: SPLIT_RUN, confirm: true, exclude })) as RestoreResult;
+  ok("an apply excluding every prefix writes nothing", emptyApply.ok === true && emptyApply.recordsRestored === 0 && emptyKV.putCount === 0);
+
+  // Keep-live-keys mode: 100 records pass its ceiling of 160 and 161 are refused.
+  const skip100 = (await runRestore(envFor(new MockKV()), { runId: SPLIT_RUN, onExisting: "skip", include: ["user:00"] })) as RestorePlan;
+  ok("a keep-live-keys request over 100 records is accepted", skip100.ok === true && skip100.plannedWrites === 100);
+  const skip161 = (await runRestore(envFor(new MockKV()), { runId: SPLIT_RUN, onExisting: "skip", include: ["user:00", "user:010", "user:011", "user:012", "user:013", "user:014", "user:015", "user:0160"] })) as RestorePlan;
+  ok("a keep-live-keys request over 161 records is refused at the limit of 160", skip161.ok === false && /covers 161 records, more than the in-account limit of 160/.test(skip161.reason ?? ""));
+}
+
 // ---- WINDOWED-RESTORE HONESTY: maxRecords < the matched set leaves records UNRESTORED, and the
 // result must say so (windowed, a numeric outOfWindow, complete:false, a "(window)" skipped marker)
 // WITHOUT flipping ok for a caller that intentionally pages with maxRecords. The sealed run holds 3
@@ -318,7 +398,8 @@ async function proofWindowed(fx: Fixture): Promise<void> {
   {
     const N = Object.keys(KVSET).length; // 3
     const MAX = 2;
-    const winReason = (n: number) => `windowed restore: ${n} record(s) beyond maxRecords were not restored; re-run with a higher maxRecords or recover the full run offline`;
+    // The 3 records in scope fit the in-account limit of 200, so the marker says to re-run without maxRecords.
+    const winReason = (n: number) => `windowed restore: ${n} record(s) beyond Max records were not restored; the ${N} records in scope fit the in-account limit of 200, so re-run without Max records, or recover the full run offline`;
 
     // DRY-RUN windowed: complete:false, windowed:true, outOfWindow=1, a "(window)" marker. ok is UNCHANGED
     // (dryRunSkipped is empty here, so ok stays true exactly as an unbounded clean dry-run -- no regression).
@@ -1854,6 +1935,7 @@ async function main(): Promise<void> {
   const fx = await setup();
   await proofDryRun(fx);
   await proofOversizeRefused(fx);
+  await proofSplitByIncludePrefix(fx);
   await proofWindowed(fx);
   await proofReservedAndSelectable(fx);
   await proofGranular(fx);

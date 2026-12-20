@@ -137,6 +137,29 @@ async function main(): Promise<void> {
     ok("(h) control: a session exchanged from the rotated secret works", exRotated.status === 200 && whoNew.status === 200 && whoNew.json.method === "token");
   }
 
+  console.log("\n(i) an exchanged session cookie meets the step-up rule; the bare bearer stays exempt");
+  {
+    const fresh = makeScheduler();
+    const ex4 = await send(fresh.env, "/admin/session/bootstrap", { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } });
+    const cookie4 = cookiePair(ex4.setCookie);
+    ok("(i) precondition: a session was minted", ex4.status === 200 && cookie4.length > 0);
+    const isStepUp = (r: Resp): boolean => r.status === 401 && r.json.stepUpRequired === true;
+    const post = (headers: Record<string, string>): Promise<Resp> => send(fresh.env, "/admin/posture/accept", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: "{}" });
+    const freshCookie = await post({ cookie: cookie4, origin: ORIGIN });
+    ok("(i) a just-exchanged cookie is a fresh factor and passes the step-up gate", !isStepUp(freshCookie));
+    const realNow = Date.now;
+    const t0 = realNow.call(Date);
+    Date.now = (): number => t0 + 6 * 60 * 1000;
+    try {
+      const staleCookie = await post({ cookie: cookie4, origin: ORIGIN });
+      ok("(i) a cookie older than the step-up window is refused 401 stepUpRequired", isStepUp(staleCookie));
+      const bearer = await post({ authorization: `Bearer ${TOKEN}` });
+      ok("(i) control: the bare bearer is not step-up gated at any age", !isStepUp(bearer));
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
   console.log(failures === 0 ? "\nTOKEN EXCHANGE VECTORS PASS" : `\n${failures} FAILURE(S)`);
   verdictReached(failures);
   if (failures > 0) process.exit(1);

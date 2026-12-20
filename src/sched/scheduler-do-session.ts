@@ -230,8 +230,8 @@ export function SessionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
       const present = rec !== undefined && typeof rec.key === "string" && rec.key.length > 0;
       if (!present) return { present: false };
       // recovery-key-too-short: the session signing key and the recovery-code HMAC key are separate records
-      // (recoverySigningKeyHealth reports the recovery half), but on an account that predates the split, this
-      // key is still the one the recovery key is adopted FROM, so its adequacy still governs the adopted key.
+      // (recoverySigningKeyHealth reports the recovery half). Where recovery codes were minted under this key
+      // before any recovery key was stored, the recovery key is a copy of it, so its adequacy governs both.
       // The HMAC requires
       // >= SESSION_KEY_BYTES (32) bytes or hmacKey throws and recovery-code sign-in is broken. Report whether the
       // STORED key decodes to an adequate length (a durable health flag, NEVER the key bytes), so a present-but-
@@ -265,24 +265,24 @@ export function SessionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     // re-resolved AND callerRole === owner (only an Owner may sign the whole account out). Audited.
     async terminateAllSessions(
       caller: { method: AuthMethod; email: string | null; subject: string | null; groups: string[]; sourceIp?: string | null } | null,
-    ): Promise<{ ok: boolean }> {
+    ): Promise<{ ok: boolean; emergency?: true }> {
       const resolved = await this.requireCapabilityResolved(caller, "roles.write");
       if (resolved.role !== "owner") throw new AuthError("forbidden: only an Owner may terminate all sessions");
-      // ORDER IS LOAD-BEARING. On an account that predates the split between the session key and the
-      // recovery-code HMAC key, deleting this key first would silently destroy every banked recovery code in
-      // the account: the break-glass an Owner reaches for after a suspected compromise would take away the
-      // break-glass they would need if the compromise were real. The recovery record is materialised LAZILY by
-      // adoption FROM this key, so it must be materialised BEFORE the key it copies is deleted. Do it in this
-      // order and an interruption between the two lines can only mean the sign-out did not happen; do it the
-      // other way and it means a factor was lost, which is the strictly worse failure this order avoids.
-      await this.recoverySigningKey(); await this.configHistorySigningKey(); // both adopt this key before it goes
+      // ORDER IS LOAD-BEARING. Recovery codes with no keyProof, and a config history written before any
+      // history key was stored, were signed under this key's bytes. The recovery-code key and the
+      // config-history key copy those bytes in that state, so both are materialised BEFORE the delete. An
+      // interruption between the two lines can then only mean the sign-out did not happen, never that a
+      // banked recovery code or a history digest was lost.
+      //
+      // On a new install both keys are random and separate from this key, and the order changes nothing.
+      await this.recoverySigningKey(); await this.configHistorySigningKey(); // both exist before the session key goes
       await this.state.storage.delete(PASSKEY_SESSION_KEY_KEY);
       await this.appendAudit({
         actorSubject: caller ? caller.subject : null, actorEmail: caller?.email ? caller.email : null,
         actorMethod: caller ? caller.method : "access", sourceIp: caller?.sourceIp ?? null,
         action: "session-terminate", outcome: "success", target: { kind: "access-policy" },
       });
-      return { ok: true };
+      return (await this.getRequireConfigApproval()) ? { ok: true, emergency: true } : { ok: true }; // never queued: under Require Approver the router alerts
     }
 
     // recordSignInContext is the unusual-location check (ASVS V6.3.5), run at every sign-in SUCCESS
@@ -627,7 +627,7 @@ export function SessionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
     async terminateUserSessions(
       req: { email?: string },
       caller: { method: AuthMethod; email: string | null; subject: string | null; groups: string[]; sourceIp?: string | null } | null,
-    ): Promise<{ ok: boolean }> {
+    ): Promise<{ ok: boolean; emergency?: true }> {
       const target = this.normaliseEmail(req.email);
       if (!target) throw new Error("email must be a valid lowercased address");
       const resolved = await this.requireCapabilityResolved(caller, "roles.write");
@@ -647,7 +647,9 @@ export function SessionMixin<TBase extends SchedulerDOCtor>(Base: TBase) {
         actorMethod: caller ? caller.method : "access", sourceIp: caller?.sourceIp ?? null,
         action: "session-terminate", outcome: "success", target: { kind: "role", email: target, role: this.effectiveRole(targetEntry, now) },
       });
-      return { ok: true };
+      // With Require Approver on this is the one fast lever that is NOT queued for a second approver (it is the
+      // emergency path while a factor revoke waits), so the reply says so and the router raises the takeover alert.
+      return (await this.getRequireConfigApproval()) ? { ok: true, emergency: true } : { ok: true };
     }
 
     // passkeySessionLogout terminates the caller's OWN sessions on an explicit logout (ASVS V7.4.1: a session is

@@ -33,6 +33,7 @@ import { buildArchive, type RecipientEntry, type Signer } from "../src/format/wr
 import { loadSigner, verifierFrom, } from "../src/keys-env.ts";
 import { b64urlEncode, concat, utf8 } from "../src/crypto/bytes.ts";
 import { runDrill, RESTORE_OOM_SAFE_BYTES } from "../src/admin/drill.ts";
+import { BUNDLE_PREFIX } from "../src/format/bundle.ts";
 import type { Env } from "../src/env.d.ts";
 import type { Destination, GetResult, PutConditionalResult } from "../src/dest/types.ts";
 import { flipBit } from "./memdest.ts";
@@ -203,6 +204,21 @@ class SpyDestination implements Destination {
     if (copy.length <= PAYLOAD_START) throw new Error("segment file too short to tamper");
     flipBit(copy, PAYLOAD_START);
     this.store.set(segKey, copy);
+  }
+
+  // tamperObject flips one bit in the named object, leaving every run object untouched. Used on the
+  // recovery bundle, whose files are covered only by the signed SHA384SUMS, never by the run's own chain.
+  tamperObject(key: string): void {
+    const bytes = this.store.get(key);
+    if (!bytes) throw new Error(`object ${key} not in store`);
+    const copy = new Uint8Array(bytes);
+    flipBit(copy, 0);
+    this.store.set(key, copy);
+  }
+
+  // dropObject removes the named object (seeding-side only; not a drill write, so it is not logged).
+  dropObject(key: string): void {
+    if (!this.store.delete(key)) throw new Error(`object ${key} not in store`);
   }
 }
 
@@ -554,6 +570,36 @@ async function main(): Promise<void> {
   ok("tampered-shard: reason is the INTEGRITY class ('integrity check failed'), NOT destination access", shardTamperedResult?.reason === "integrity check failed");
   ok("tampered-shard: reason is NOT a destination-access/availability class", !/destination access|object missing|recovery check/.test(shardTamperedResult?.reason ?? ""));
   ok("tampered-shard: drill wrote nothing (read-only)", spy6.putLog.length === 0);
+
+  // ---- SCENARIO 7: the drill verifies the RECOVERY BUNDLE, not only the run ----------------------------
+  // Offline recovery reads _RECOVERY/<version>/ (FORMAT.md, RECOVER.md, signer.pub, SHA384SUMS + its
+  // signature). None of those objects is covered by the run's own chain, so a drill that opened only the run
+  // passed over a tampered or missing bundle and certified a recovery path that would not work. RED before
+  // the fix: both cases below returned ok:true.
+  console.log("drill-scenario-7: recovery bundle tampered or missing");
+  ok("bundle: the sealed archive carries the recovery bundle", archive.has(`${BUNDLE_PREFIX}SHA384SUMS`) && archive.has(`${BUNDLE_PREFIX}RECOVER.md`));
+  for (const mode of ["manual drill", "scheduled windowed drill"] as const) {
+    const spy7 = new SpyDestination();
+    spy7.seed(archive);
+    spy7.tamperObject(`${BUNDLE_PREFIX}RECOVER.md`);
+    spy7.putLog.length = 0;
+    const env7 = { SCHEDULER: {} as unknown as DurableObjectNamespace, DEST_KIND: "r2", DEST_R2: makeR2Adapter(spy7), SIGNER_PRIVATE: signerPrivateB64, OPERATIONAL_PRIVATE: operationalPrivateB64 } as unknown as Env;
+    const r7 = mode === "manual drill" ? await runDrill(env7, RUN_ID) : await runDrill(env7, RUN_ID, null, { cursor: 0, window: 2 });
+    ok(`bundle-tampered (${mode}): ok is false`, r7.ok === false);
+    ok(`bundle-tampered (${mode}): reason is the INTEGRITY class`, r7.reason === "integrity check failed");
+    ok(`bundle-tampered (${mode}): drill wrote nothing`, spy7.putLog.length === 0);
+  }
+  {
+    const spy8 = new SpyDestination();
+    spy8.seed(archive);
+    spy8.dropObject(`${BUNDLE_PREFIX}SHA384SUMS`);
+    spy8.putLog.length = 0;
+    const env8 = { SCHEDULER: {} as unknown as DurableObjectNamespace, DEST_KIND: "r2", DEST_R2: makeR2Adapter(spy8), SIGNER_PRIVATE: signerPrivateB64, OPERATIONAL_PRIVATE: operationalPrivateB64 } as unknown as Env;
+    const r8 = await runDrill(env8, RUN_ID);
+    ok("bundle-missing: ok is false", r8.ok === false);
+    ok("bundle-missing: missingObjectKey names the absent bundle object", r8.missingObjectKey === `${BUNDLE_PREFIX}SHA384SUMS`);
+    ok("bundle-missing: drill wrote nothing", spy8.putLog.length === 0);
+  }
 
   // ---- summary ------------------------------------------------------------
   console.log(failures === 0 ? "\nALL DRILL VALIDATIONS PASS" : `\n${failures} FAILURE(S)`);

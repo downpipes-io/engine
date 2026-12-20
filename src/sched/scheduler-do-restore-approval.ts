@@ -298,7 +298,7 @@ export function RestoreApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase)
       // caller with no subject (the bare-token break-glass) cannot be a maker, so a request from it is
       // refused (dual control needs two attributable, stable identities). The email is recorded for display
       // only. This keeps maker != checker meaningful AND keyed on the immutable identity.
-      const requesterSubject = caller ? caller.subject : null;
+      const requesterSubject = caller ? this.normaliseSubject(caller.subject) : null; // stored in the form authority keys on; a subject it rejects is refused below
       const requestedBy = caller?.email ? caller.email : null;
       if (requesterSubject === null) {
         await recordApprovalFault(this.state.storage, "request", "identity-unattributable");
@@ -366,7 +366,7 @@ export function RestoreApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase)
         await recordApprovalFault(this.state.storage, "approve", "no-such-request");
         throw new Error("no such request");
       }
-      const checkerSubject = caller ? caller.subject : null;
+      const checkerSubject = caller ? this.normaliseSubject(caller.subject) : null; // the normalised form, as stored for the requester
       const checkerEmail = caller?.email ? caller.email : null;
       // A token-fallback caller has no STABLE subject and so cannot be a distinct checker; refuse (dual
       // control needs two attributable, stable identities, maker != checker by subject).
@@ -495,7 +495,7 @@ export function RestoreApprovalMixin<TBase extends SchedulerDOCtor>(Base: TBase)
       // The "requester also sees their own" rule keys on the STABLE subject (the maker != checker axis), so
       // a requester sees their own requests regardless of email-case variance and a recycled email never
       // sees a departed member's requests. Approvers see everything (the router's role check decides that).
-      const subject = caller ? caller.subject : null;
+      const subject = caller ? this.normaliseSubject(caller.subject) : null;
       const visible = [...map.values()].filter((r) => canRequesterSee(r, subject, callerIsApprover));
       return visible.map((r) => viewStatus(r, now)).sort((a, b) => (a.requestedAt < b.requestedAt ? 1 : a.requestedAt > b.requestedAt ? -1 : 0));
     }

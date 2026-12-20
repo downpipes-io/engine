@@ -25,7 +25,7 @@ The licence and the update channel are optional and never gate a backup or a rec
 downpipes covers the Cloudflare data and configuration layer and Workers code, not every part of
 the compute layer. Know the scope before you depend on it for recovery.
 
-- **Covered.** Workers KV, R2, Secrets Store, D1, and Cloudflare configuration across 313 zone and
+- **Covered.** Workers KV, R2, Secrets Store, D1, and Cloudflare configuration across 308 zone and
   account surfaces, including DNS records, WAF and rulesets, page and firewall rules, Access /
   Zero-Trust, load balancers, Email Routing, Logpush, Turnstile, and account members and roles.
   The configuration surfaces also hold the settings of Queues, Vectorize indexes, Hyperdrive and
@@ -39,7 +39,7 @@ the compute layer. Know the scope before you depend on it for recovery.
 - **Limits.** D1 is backed up as a resumable sequence of page records read from one D1 Sessions
   snapshot, and each page holds at most 96 MiB in memory. Restore replays the records into a
   fresh, empty target (a partial restore says so and asks you to drop and retry). A default
-  cf-config *restore* writes back only the 60 surfaces whose writers passed a live round trip. The
+  cf-config *restore* writes back only the 58 surfaces whose writers passed a live round trip. The
   other surfaces are backed up and listed out of band with guidance for an operator to re-apply
   them. The engine never blind-writes them to production.
 
@@ -426,6 +426,24 @@ fields, and `keys.updateSigner` gives `configured`, `signerFingerprint` and `mal
 Both fields are absent when no source gives a value. The engine does not verify them; they
 are documentation the operator cross-checks against the published release. An empty value
 after trimming is treated as unset.
+
+## Optional: email a security alert when the scheduler is unreachable
+
+A security alert reads its notification channels from the scheduler Durable Object. When the scheduler is
+unreachable or answers unusably, the alert cannot reach those channels. Set `ALERT_FALLBACK_EMAIL_TO` to a
+comma-separated list of custom-domain addresses and the Worker emails the alert to them directly:
+
+```toml
+[vars]
+ALERT_FALLBACK_EMAIL_TO = "oncall@your-custom-domain.example"
+```
+
+- It needs the `EMAIL` binding and `EMAIL_FROM`, as for any engine email. With the variable unset, no fallback email is sent.
+- The email carries the alert text and states that the alert was not sent to your configured channels and is not in the notification history.
+- An alert waits at most 5 seconds for each scheduler call. A scheduler that does not answer in that time counts as unreachable.
+- At most 6 fallback emails are sent per 10 minutes per Worker isolate. An alert over the limit is recorded and not sent.
+- The outcome is recorded as a `notify.alert-fallback-*` fault in the support pack once the scheduler answers again. A Worker that is replaced before then loses that record, and the email is the only trace.
+- The fallback covers the alerts that come from admin requests (recovery codes, sign-in changes, dual control, posture). It does not cover the scheduled notifications.
 
 ## Verifying and operating
 

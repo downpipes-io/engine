@@ -24,6 +24,7 @@
 // Run with: node test/validate-cf-config-surface-count.ts
 // Print only (machine-readable line, no PASS banner): the JSON line is always emitted on its own.
 
+import { readFileSync } from "node:fs";
 import { PROVEN_WRITE_SURFACES } from "../src/sources/cf-config-write-generated.ts";
 import {
   CF_CONFIG_INBAND_COUNT,
@@ -54,14 +55,14 @@ import { verdictReached } from "./lib/verdict-guard.ts";
 // across the website, docs and console still cites "216 surfaces" and needs a later (P5) regeneration
 // from the canonical line this validator prints.
 const DOCUMENTED = {
-  total: 309,
-  inband: 85,
+  total: 308,
+  inband: 83,
   // `proven` is the count that may be QUOTED as automated restore. `inband` counts every surface
   // carrying a write(), most of which are generated from Cloudflare's schema and are off by default.
-  proven: 60,
-  tiers: { idempotent: 175, ordered: 76, reprovision: 58 },
+  proven: 58,
+  tiers: { idempotent: 174, ordered: 76, reprovision: 58 },
   zone: 118,
-  account: 191,
+  account: 190,
 };
 
 // Surfaces for Cloudflare APIs that Cloudflare has retired. None of them may be in the registry:
@@ -128,6 +129,20 @@ for (const id of RETIRED_SURFACE_IDS) {
   if (CF_CONFIG_SURFACES.some((s) => s.id === id)) {
     failures += 1;
     console.error(`  FAIL retired surface "${id}" is in the registry`);
+  }
+}
+
+// [1e] the engine README quotes the live counts
+const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const readmeClaims = [
+  `captures ${liveTotal} configuration surfaces (${liveScope.zone} zone-scoped, ${liveScope.account} account-scoped)`,
+  `| ${liveTotal} zone and account surfaces (`,
+  `the ${liveTotal} split into ${liveTiers.idempotent} idempotent, ${liveTiers.ordered} ordered and ${liveTiers.reprovision} reprovision`,
+];
+for (const claim of readmeClaims) {
+  if (!readme.includes(claim)) {
+    failures += 1;
+    console.error(`  FAIL README.md does not contain the live count text: ${claim}`);
   }
 }
 

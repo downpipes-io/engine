@@ -130,6 +130,12 @@ function testRestoreClassifier(): void {
   // The refusals that WROTE NOTHING and persisted nowhere at all.
   ok("the reserved-binding refusal classifies (the whole restore refused before any write)", classifyRestoreFaultClass(RESERVED_REASON) === "reserved-binding");
   ok("the oversized in-account refusal is too-large (OFFLINE-RECOVERABLE, never loss)", classifyRestoreFaultClass(inAccountTooLargeReason(9000)) === "too-large");
+  ok("the oversized D1 database refusal is too-large", classifyRestoreFaultClass(inAccountTooLargeReason(300, 200, { d1Tables: false, largestD1: { name: "app", records: 250 } })) === "too-large");
+  ok("the oversized d1Tables refusal is too-large", classifyRestoreFaultClass(inAccountTooLargeReason(300, 200, { d1Tables: true, largestD1: { name: "app", records: 300 } })) === "too-large");
+  // A scope with a D1 database under the limit keeps the include-prefix split, and says to keep the database whole.
+  const smallD1 = inAccountTooLargeReason(900, 200, { d1Tables: false, largestD1: { name: "app", records: 40 } });
+  ok("a scope with a small D1 database keeps the split and keeps each D1 database whole", /split it with include prefixes into requests of at most 200 records each\. Keep each D1 database whole in one request\./.test(smallD1));
+  ok("a scope with no D1 record carries no D1 clause", !/D1/.test(inAccountTooLargeReason(900, 200, { d1Tables: false, largestD1: null })));
   ok("a windowed partial is windowed, NOT the oversized refusal (both mention the offline CLI)", classifyRestoreFaultClass(windowSkippedReason(12, 0)) === "windowed");
   ok("a D1-bearing windowed partial is still windowed", classifyRestoreFaultClass(windowSkippedReason(12, 3)) === "windowed");
   // The break-glass-only posture is an HONEST REFUSAL ("this engine holds no in-account read-back key; recovery

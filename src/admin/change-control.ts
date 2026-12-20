@@ -27,7 +27,7 @@
 // PARAMS ARE THE CUSTOMER'S OWN CONFIG, WITH ONE EXCEPTION, and the exception is why the read-time
 // projection and the at-rest scrub at the foot of this file exist. A config mutation's params are the same
 // data the config snapshot and GET /downpipes already expose: downpipe ids/names/selectors + secret NAMES
-// (never bound-secret values), role grants, and notify routing. Seventeen of the eighteen kinds are exactly
+// (never bound-secret values), role grants, and notify routing. Nineteen of the twenty kinds are exactly
 // that. notify-channel-set is not: it stores the submitted NotifyChannel VERBATIM, so its params hold the
 // channel's url (a Slack/Teams/generic-webhook ingest url, whose token usually rides in the path), its
 // PagerDuty routingKey, and its JSM/ServiceNow apiKey. The params are stored verbatim so the replay is
@@ -43,6 +43,7 @@ import { sha384 } from "../crypto/primitives.ts";
 import { canonicalJSON } from "../format/canonjson.ts";
 import { approvalDwellRefusal, type GovernanceDecision } from "./approvals.ts";
 import { webhookHost } from "./config-snapshot.ts";
+import { sameEmail, sameSubject } from "./dual-control-identity.ts";
 import type { Capability } from "./identity.ts";
 
 // ConfigChangeKind is the CLOSED set of config mutations the gate covers: exactly the config-mutating
@@ -77,7 +78,9 @@ export type ConfigChangeKind =
   | "expiry-item-set" // POST /expiry -> addExpiryItem (a tracked credential/key expiry)
   | "expiry-item-delete" // POST /expiry/delete -> deleteExpiryItem
   | "coverage-inventory" // POST /coverage/inventory -> setCoverageInventory
-  | "cf-config-mode-set"; // POST /cf-config/mode -> setCfConfigMode (a cf-config downpipe's capture mode: auto | manual)
+  | "cf-config-mode-set" // POST /cf-config/mode -> setCfConfigMode (a cf-config downpipe's capture mode: auto | manual)
+  | "signin-factors-revoke" // POST /signin-factors/revoke -> revokeSignInFactors (every passkey, recovery code and pending invite of one member)
+  | "passkey-credential-delete"; // POST /passkey/credentials/delete -> revokePasskeyCredential, for ANOTHER member's credential only
 
 // CHANGE_KINDS is the value-level companion to the type-only union (the union cannot be iterated at
 // runtime), used by isConfigChangeKind and by the validator's "the dispatcher covers every kind" check.
@@ -101,6 +104,8 @@ export const CHANGE_KINDS: readonly ConfigChangeKind[] = [
   "expiry-item-delete",
   "coverage-inventory",
   "cf-config-mode-set",
+  "signin-factors-revoke",
+  "passkey-credential-delete",
 ];
 
 // isConfigChangeKind guards a stored/forwarded kind against the closed set, mirroring isRole/isCapability.
@@ -146,6 +151,11 @@ export const CHANGE_WRITE_CAPABILITY: Record<ConfigChangeKind, Capability> = {
   // POST /cf-config/mode router gate requires; setCfConfigMode itself takes no caller and re-checks nothing,
   // so at apply this entry is the only thing that answers for it).
   "cf-config-mode-set": "downpipe.write",
+  // Revoking every sign-in factor of a member needs the capability the route and revokeSignInFactors already
+  // require (roles.write); the approver holds the same one.
+  "signin-factors-revoke": "roles.write",
+  // Removing another member's passkey needs the capability revokePasskeyCredential already asks for (roles.write).
+  "passkey-credential-delete": "roles.write",
 };
 
 // A single plain-English change line, mirrored from config-history's ConfigChange so the pending record
@@ -156,6 +166,29 @@ export interface PendingChangeLine {
   kind: "added" | "removed" | "changed";
   area: string;
   text: string;
+}
+
+// credentialChangeLine is the one diff line for the two sign-in factor kinds, whose effect is not part of the
+// config snapshot (so the snapshot diff is empty and the approver would otherwise approve a blank change).
+// The revoke is bound to the factors held when it was requested, so the line says a change to them supersedes
+// it. `credEmail` is the stored credential's address, for the passkey kind.
+export function credentialChangeLine(kind: ConfigChangeKind, params: unknown, credEmail: string | undefined): PendingChangeLine | null {
+  if (kind === "signin-factors-revoke") {
+    const target = (params as { email?: unknown } | null)?.email;
+    const who = typeof target === "string" && target.trim() !== "" ? target.trim().toLowerCase() : "the named member";
+    return { kind: "removed", area: "role", text: `Every sign-in factor of ${who} (passkeys, recovery codes and pending invites) is removed and their sessions end; if their factors change before this is approved, it is superseded` };
+  }
+  if (kind === "passkey-credential-delete") return { kind: "removed", area: "role", text: `One passkey of ${credEmail ?? "the named member"} is removed and their sessions end` };
+  return null;
+}
+
+// removedAccessOf reads, from the result of the apply, whether a way in was really closed. Only the two
+// sign-in factor kinds report it; every other kind returns undefined and the record carries no flag.
+export function removedAccessOf(kind: ConfigChangeKind, applied: unknown): boolean | undefined {
+  const r = (applied ?? {}) as { sessionsTerminated?: unknown; deleted?: unknown };
+  if (kind === "signin-factors-revoke") return r.sessionsTerminated === true;
+  if (kind === "passkey-credential-delete") return r.deleted === true;
+  return undefined;
 }
 
 // PendingConfigChange is one queued change request, held in the scheduler DO under
@@ -200,6 +233,15 @@ export interface PendingConfigChange {
   diff: PendingChangeLine[]; // plain-English (Australian) change list: current config -> the would-be config
   contentHash: string; // "sha384:" over { kind, params, proposedBy, proposedBySubject, proposedByGroups, baseVersionId, baseVersionHash }
   status: PendingChangeStatus;
+  // removedAccess is set on an APPLIED sign-in factor revoke or passkey delete, from the result the apply
+  // returned: true when a way in was really closed, false when the apply found nothing to remove. The router
+  // reads it to decide whether the credential-change alert is true. Absent on every other kind and on a
+  // record that is not applied. Not bound into contentHash: it is an outcome, not a decision input.
+  removedAccess?: boolean;
+  // factorFingerprint is set on a PENDING sign-in factor revoke: a digest of the factors the member held when it
+  // was requested. The apply compares it with the factors held then, and a difference supersedes the request.
+  // Absent on every other kind. Not bound into contentHash: the approve-time comparison is its whole use.
+  factorFingerprint?: string;
   approvedBy?: string; // the CHECKER's verified email; set on apply; MUST differ from proposedBy
   approvedAt?: string;
   // supersededAt/supersededReason are set when an approve is refused because the base config moved (the
@@ -283,6 +325,9 @@ export async function changeContentHash(
   return `sha384:${hexEncode(await sha384(canonicalJSON(binding)))}`;
 }
 
+// The maker != checker comparison forms (subject trimmed; email NFC, trimmed, lowercased) live in the shared
+// leaf module dual-control-identity.ts, so every dual-control path compares identities the same way.
+
 // canApproveChange decides whether a caller may APPROVE a pending change, returning a precise refusal
 // reason or null to allow. It encodes the dual-control-specific rules; the WRITE-CAPABILITY check (the
 // approver holds CHANGE_WRITE_CAPABILITY[kind]) is the DO's own re-resolution and is passed in as
@@ -317,11 +362,15 @@ export function canApproveChange(
   // Maker != checker on the subject axis (primary): a self-approval is refused even across an email
   // change, exactly as restore dual control compares subjects. record.proposedBySubject is non-null for
   // any change proposed after the subject re-key; a null (legacy) value falls through to the email floor.
-  if (record.proposedBySubject !== null && approverSubject === record.proposedBySubject) {
+  // Both sides are compared in the form roleForCaller keys authority on (outer whitespace trimmed), so an
+  // old record that holds a raw subject is still matched.
+  if (typeof record.proposedBySubject === "string" && approverSubject !== null && sameSubject(approverSubject, record.proposedBySubject)) {
     return { ok: false, reason: "cannot approve your own change", reasonCode: "self-approval" };
   }
-  // Email floor (belt-and-suspenders): also refuse a same-display-email self-approval.
-  if (approverEmail === record.proposedBy) {
+  // Email floor (belt-and-suspenders): also refuse a same-email self-approval. Both sides are compared in
+  // one canonical form (trimmed, lowercased, Unicode NFC) because each sign-in method hands over the
+  // address as its provider spelled it, so one person under two subjects can differ only in case.
+  if (sameEmail(approverEmail, record.proposedBy)) {
     return { ok: false, reason: "cannot approve your own change", reasonCode: "self-approval" };
   }
   if (!approverHasWriteCap) {
@@ -369,7 +418,7 @@ export function baseMoved(record: PendingConfigChange, liveHeadId: number, liveH
 // deliberately withholds from them.
 //
 // THE REMEDY IS A READ-TIME REDACTION, NOT A TIGHTER GATE, and the choice is load-bearing. The inbox holds
-// all eighteen kinds; gating the route on notify.config would blind an access-admin to the queued ROLE
+// all twenty kinds; gating the route on notify.config would blind an access-admin to the queued ROLE
 // change they are the natural approver of, and per-record filtering by the caller's capability would make
 // the governance queue itself invisible to the viewer whose whole purpose is to watch it. Neither buys
 // anything the redaction does not.

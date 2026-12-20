@@ -79,8 +79,37 @@ removal of an Owner is queued for another Owner's approval, and the engine answe
 whether or not config approval is required. The Owner who is being removed may approve it. An
 access-admin may not. While two or more Owners exist, you cannot revoke an Owner's sign-in factors:
 remove their Owner role first, then revoke. With exactly two Owners, if one Owner cannot sign in, the
-other cannot remove them alone. Use that Owner's recovery code, the `ADMIN_TOKEN` break-glass, or your
-identity provider's SCIM deprovision, which these rules do not gate.
+other cannot remove them alone. The ways to act without a second Owner are the `ADMIN_TOKEN`
+break-glass and your identity provider's SCIM deprovision, and neither of them waits for an approver.
+That Owner's own recovery code lets them sign in again; it does not remove anyone.
+
+**Sign-in factors and passkeys need a second approver while Require Approver is on.** A revoke of
+another member's sign-in factors (`POST /admin/signin-factors/revoke`) and the delete of another
+member's passkey (`POST /admin/passkey/credentials/delete`) are queued, and the engine answers 202 with
+the change id. Nothing is removed and no session ends until another holder of `roles.write` approves the
+change in the pending changes list. The person who asked cannot approve it. A revoke of every sign-in
+factor is bound to the factors the member held when it was requested: if a passkey, recovery record or
+invite is added or removed before it is approved, the request is superseded and must be raised again.
+A member who deletes their own passkey is never queued, and with Require Approver off both
+calls apply at once. The delete of an Owner's passkey needs an Owner to approve it; an access-admin
+cannot. With one Owner, the request is refused and the error names the `ADMIN_TOKEN` break-glass route.
+
+**The emergency path.** `POST /admin/sessions/terminate-user` is never queued. It ends a member's
+sessions at once, and the member signs in again, so it is the fast first step when a session may be
+compromised. `POST /admin/sessions/terminate-all` is never queued either; only an Owner can call it,
+and it ends every member's sessions. While Require Approver is on, every call to either route writes a
+`session-terminate` audit row and raises the credential-change alert.
+
+**The SCIM exception.** A SCIM bearer token can remove the sign-in factors of a non-Owner member with no
+approver, and it can delete a non-Owner's role with no approver. Hold the SCIM bearer as closely as the
+`ADMIN_TOKEN`.
+
+**Break-glass with Require Approver on.** The bare `ADMIN_TOKEN` has no person behind it, so with the gate
+on it cannot propose a change and cannot approve one. It can switch Require Approver off at once
+(`POST /admin/config/approval-policy` with `requireConfigApproval: false`); that is audited and raises
+the disarm alert. In an emergency, end the member's sessions with `sessions/terminate-user`, then either
+have a second `roles.write` holder approve the queued change, or switch Require Approver off with the
+token, make the change, and switch it on again. A token that has been retired cannot do this.
 
 The Owner who issued an Owner invite that nobody has accepted yet may withdraw it at once with a
 removal. It is audited as usual. An invite somebody else issued, or one that has been accepted, needs a

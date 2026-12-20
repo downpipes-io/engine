@@ -814,3 +814,20 @@ export async function routeEngineNotification(
     return { delivered: false, routingFailed: true };
   }
 }
+
+// CRITICAL_PEAK_EVENTS are the events whose base severity (severityOf) is below critical but which an
+// emitter raises to critical: posture-regression (a critical-check regression in admin/router-notify.ts,
+// and the wiped control plane in cron/control-plane-pass.ts) and run-at-risk-eviction (one proven copy
+// would remain, sched/scheduler-do-sre-alerting.ts).
+export const CRITICAL_PEAK_EVENTS: readonly NotifyEvent[] = ["posture-regression", "run-at-risk-eviction"];
+
+// DEFAULT_RULE_EVENTS is the event list of the global rule the first channel creates when no rule exists
+// (scheduler-do-notify.ts addNotifyChannel). It holds EVERY event that can reach a channel at critical
+// severity (each base-critical event, which includes update-rollback-needed, plus CRITICAL_PEAK_EVENTS) and
+// backup-stale. So each critical alert the console promises (for example the update screen's "a critical
+// alert to roll back") reaches the first channel with no rule edit. Success-class events stay off.
+export const DEFAULT_RULE_EVENTS: readonly NotifyEvent[] = [
+  ...NOTIFY_EVENT_NAMES.filter((e) => severityOf(e) === "critical"),
+  ...CRITICAL_PEAK_EVENTS,
+  "backup-stale",
+];

@@ -610,6 +610,11 @@
     "detail": "digest"
   },
   {
+    "file": "src/sched/scheduler-do-config-version.ts",
+    "kind": "random",
+    "detail": "getRandomValues"
+  },
+  {
     "file": "src/sched/scheduler-do-dest-config.ts",
     "kind": "random",
     "detail": "randomUUID"

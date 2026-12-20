@@ -5,6 +5,8 @@
 
 import {
   severityOf,
+  NOTIFY_EVENT_NAMES,
+  ruleSelects,
   type NotifyChannel,
   type NotifyRule,
   type NotifyHistoryEntry,
@@ -47,13 +49,27 @@ async function testNotifyCrudChannels(): Promise<void> {
   const { stub } = makeScheduler();
   // An operator can add a channel; the FIRST channel creates the default-on rule.
   const channelId = await seedFirstChannel(stub);
-  // The default-on rule exists now: a global rule selecting backup-failure + backup-stale -> the new channel.
+  // The default-on rule exists now: a global rule selecting every event that can arrive at critical
+  // severity, plus backup-stale -> the new channel. The update screen promises "a critical alert to roll
+  // back", so update-rollback-needed must reach the first channel with no rule edit.
   {
     const rules = (await (await stubFetch(stub, "GET", "/notify/rules")).json()) as NotifyRule[];
     ok("crud: default-on rule created on first channel", rules.length === 1);
     const dr = rules[0]!;
     ok("crud: default rule is global", dr.scope.kind === "global");
-    ok("crud: default rule selects failure + stale", Array.isArray(dr.events) && dr.events.includes("backup-failure") && dr.events.includes("backup-stale"));
+    ok("crud: default rule min severity is warning", dr.minSeverity === "warning");
+    ok("crud: default rule selects every base-critical event + stale", Array.isArray(dr.events) && dr.events.includes("backup-stale") && NOTIFY_EVENT_NAMES.filter((e) => severityOf(e) === "critical").every((e) => (dr.events as readonly string[]).includes(e)));
+    // The events an emitter raises to critical: listed by name so a rule that misses one fails here.
+    const criticalCapable = ["backup-failure", "restore-test-fail", "recovery-code-abuse", "canary-dead", "update-rollback-needed", "posture-regression", "run-at-risk-eviction"] as const;
+    for (const e of criticalCapable) {
+      ok(`crud: default rule lists ${e}`, Array.isArray(dr.events) && dr.events.includes(e));
+      ok(`crud: a critical ${e} routes to the first channel`, ruleSelects(dr, e, "critical", "p1") && dr.channelIds.includes(channelId));
+    }
+    // Success-class events stay off the default rule (they reach a channel only through a rule that names them).
+    for (const e of ["backup-success", "restore-test-pass", "restore-applied", "role-change", "canary-recovered"] as const) {
+      ok(`crud: default rule leaves ${e} off`, Array.isArray(dr.events) && !dr.events.includes(e));
+    }
+    ok("crud: default rule lists nothing but the critical-capable events and backup-stale", Array.isArray(dr.events) && dr.events.length === criticalCapable.length + 1);
     ok("crud: default rule targets the new channel", dr.channelIds.includes(channelId));
   }
   // Adding a SECOND channel does NOT create another default rule.

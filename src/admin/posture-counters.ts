@@ -296,6 +296,7 @@ export const UPDATE_REFUSAL_COUNTER_NAMES = [
   "update-refused-high-water", // the target version is at or below the recorded high-water mark: a DOWNGRADE was refused
   "update-refused-freshness-replay", // THE ATTACK SIGNAL: the artefact's issuedAt / sequence is not fresh (a replayed or back-dated update). The only guard whose refusal emitted nothing at all
   "update-refused-no-target", // the action named no resolvable target version / artefact
+  "update-refused-stale-target", // a rollback was confirmed against one target, and the recorded known-good had moved by the time it arrived: nothing was deployed, the operator confirms again
   // THE APPLY LEG'S OWN GUARDS. The four names below sit behind a recordUpdateRefusal audit event, and the
   // pack's configEvents excerpt deliberately drops the audit target's `detail` -- so without these names, every
   // one of them would reach a support engineer as the same unclassed "update-refused / denied" row. "We clicked
@@ -330,6 +331,7 @@ export const UPDATE_GUARD_CLASSES = [
   "high-water",
   "freshness-replay",
   "no-target",
+  "stale-target",
   "pending-open",
   "artefact-resolve",
   "artefact-download",

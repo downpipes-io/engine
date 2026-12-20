@@ -212,11 +212,16 @@ export function consoleRollbackTargetFrom(rec: { lastConsole?: { outcome?: strin
 // executeConsoleRollback runs the standalone console rollback (the console arm of POST /update/rollback):
 // resolve the recorded known-good, deploy it at 100%, confirm, and persist + audit the outcome. The same
 // safe-recovery-direction rule as the engine rollback: never dual-control-gated.
-export async function executeConsoleRollback(args: { env: Env; scheduler: DurableObjectStub; actor: RouteActor; accountId: string; token: string }): Promise<ConsoleRollbackResult> {
+// target (optional): the console known-good the caller already read and graded (the rollback route's
+// stale-target guard), so the version deployed is the version checked rather than a second read of the record.
+export async function executeConsoleRollback(args: { env: Env; scheduler: DurableObjectStub; actor: RouteActor; accountId: string; token: string; target?: string }): Promise<ConsoleRollbackResult> {
   const { env, scheduler, actor } = args;
-  const recResp = await scheduler.fetch(doURL("/update-status"), { method: "GET" });
-  const rec = (await recResp.json()) as { lastConsole?: { outcome?: string; fromVersion?: string } | null };
-  const target = consoleRollbackTargetFrom(rec).trim();
+  let target = args.target;
+  if (target === undefined) {
+    const recResp = await scheduler.fetch(doURL("/update-status"), { method: "GET" });
+    const rec = (await recResp.json()) as { lastConsole?: { outcome?: string; fromVersion?: string } | null };
+    target = consoleRollbackTargetFrom(rec).trim();
+  }
   const driver = makeCfAssetsDeployDriver({ token: args.token, accountId: args.accountId, scriptName: consoleScriptName(env), engineScriptName: engineScriptName(env) });
   const r = await rollbackConsoleComponent(driver, { toVersion: target });
   if (r.outcome === "reverted" || r.outcome === "reverted-unverified") {

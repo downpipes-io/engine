@@ -23,10 +23,10 @@
 
 import { SchedulerDO } from "../src/sched/scheduler-do.ts";
 import { CALLER_HEADER, encodeCaller, type Caller } from "../src/admin/identity.ts";
-import { APPROVAL_MIN_DWELL_MS, APPROVAL_TTL_MS, approvalKey, restorePlanHash, TOO_SOON_REFUSAL_CODE, type RestoreApproval } from "../src/admin/approvals.ts";
-import { OWNER_ACTION_PREFIX, type PendingOwnerAction } from "../src/admin/owner-action.ts";
+import { APPROVAL_MIN_DWELL_MS, APPROVAL_TTL_MS, approvalKey, canApprove, canRequesterSee, isUsableApproval, restorePlanHash, TOO_SOON_REFUSAL_CODE, type RestoreApproval } from "../src/admin/approvals.ts";
+import { canRequesterSeeOwnerAction, OWNER_ACTION_PREFIX, type PendingOwnerAction } from "../src/admin/owner-action.ts";
 import { changeKey, type PendingConfigChange } from "../src/admin/change-control.ts";
-import { canApprovePrune, type PruneApproval } from "../src/admin/prune-approvals.ts";
+import { canApprovePrune, canRequesterSeePrune, isUsablePruneApproval, type PruneApproval } from "../src/admin/prune-approvals.ts";
 import { ORG_POLICY_KEY } from "../src/sched/scheduler-do-records.ts";
 import { ageRecord, notePlanAnchor, seedBoundRole } from "./testutil.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
@@ -184,6 +184,66 @@ async function main(): Promise<void> {
     const aged: PruneApproval = { ...base, requestedAt: new Date(now - AGE_PAST_DWELL).toISOString() };
     const late = canApprovePrune(aged, checkerEmail, "sub-dwell-checker", now);
     ok("[prune] the SAME record, raised APPROVAL_MIN_DWELL_MS+1s earlier, is admitted", late.ok === true);
+  }
+
+  // =========================================================================================
+  // SECTION 4b: maker != checker holds when one person presents a differently written identity, on the restore
+  // and prune approval helpers. A subject with outer whitespace on either side, or an email that differs only
+  // in letter case or Unicode form under a second subject, is refused as a self-approval. A different person
+  // is still admitted, and the apply-time gates refuse a record whose two subjects differ only in padding.
+  // =========================================================================================
+  {
+    const nowB = Date.now();
+    const agedAt = new Date(nowB - AGE_PAST_DWELL).toISOString();
+    const expiresB = new Date(nowB + APPROVAL_TTL_MS).toISOString();
+    const restoreRec = (requesterSubject: string, requestedBy: string): RestoreApproval =>
+      ({ planHash: "sha384:b691-restore", runId: "run-b691", isLatest: true, plannedWrites: 1, bytes: 1, redirectBinding: null, requesterSubject, requestedBy, requesterGroups: [], requestedAt: agedAt, reason: "b691", status: "requested", expiresAt: expiresB }) as RestoreApproval;
+    const pruneRec = (requesterSubject: string, requestedBy: string): PruneApproval =>
+      ({ planHash: "sha384:b691-prune", downpipeId: "dp_b691", retainedRuns: 1, supersededRuns: 1, requesterSubject, requestedBy, requesterGroups: [], requestedAt: agedAt, reason: "b691", status: "requested", expiresAt: expiresB }) as PruneApproval;
+    const refusedAsSelf = (d: { ok: boolean; reason?: string }): boolean => d.ok === false && /cannot approve your own request/.test(d.reason ?? "");
+
+    // The Unicode pair, written with explicit escapes so the two forms cannot be flattened to one by an editor:
+    // NFC is the precomposed U+00E9, NFD is "e" followed by the combining acute accent U+0301.
+    const EMAIL_NFC = String("rené@acme.example");
+    const EMAIL_NFD = String("rené@acme.example");
+    ok("[unicode] the pair holds one NFC form and one NFD form that differ as strings", EMAIL_NFC !== EMAIL_NFD && EMAIL_NFC === EMAIL_NFC.normalize("NFC") && EMAIL_NFD !== EMAIL_NFD.normalize("NFC") && EMAIL_NFD.normalize("NFC") === EMAIL_NFC);
+    ok("[restore] the Unicode pair also refuses with the forms swapped", refusedAsSelf(canApprove(restoreRec("iss|b691-a", EMAIL_NFD), EMAIL_NFC, "iss|b691-b", nowB)));
+    ok("[prune] the Unicode pair also refuses with the forms swapped", refusedAsSelf(canApprovePrune(pruneRec("iss|b691-a", EMAIL_NFD), EMAIL_NFC, "iss|b691-b", nowB)));
+
+    // B-692: the three visibility helpers compare the requester subject in the one comparison form, so an old
+    // record holding a padded subject is still visible to its own requester, and a damaged side never matches.
+    const ownerRec = (proposedBySubject: string | null): PendingOwnerAction => ({ id: "b692", proposedBySubject }) as unknown as PendingOwnerAction;
+    ok("[restore] a requester sees their own request whose stored subject is padded", canRequesterSee(restoreRec("iss|b692-a ", "one@acme.example"), "iss|b692-a", false));
+    ok("[restore] a requester presenting a padded subject sees their own request", canRequesterSee(restoreRec("iss|b692-a", "one@acme.example"), " iss|b692-a ", false));
+    ok("[restore] a different requester does not see it", !canRequesterSee(restoreRec("iss|b692-a", "one@acme.example"), "iss|b692-b", false));
+    ok("[restore] an empty stored subject is visible to no non-approver, not even an empty one", !canRequesterSee(restoreRec("", "one@acme.example"), "", false) && !canRequesterSee(restoreRec("   ", "one@acme.example"), "", false));
+    ok("[restore] a caller with no subject sees only the approver view", !canRequesterSee(restoreRec("iss|b692-a", "one@acme.example"), null, false) && canRequesterSee(restoreRec("iss|b692-a", "one@acme.example"), null, true));
+    ok("[prune] a requester sees their own request whose stored subject is padded", canRequesterSeePrune(pruneRec("iss|b692-a ", "one@acme.example"), "iss|b692-a", false));
+    ok("[prune] a requester presenting a padded subject sees their own request", canRequesterSeePrune(pruneRec("iss|b692-a", "one@acme.example"), " iss|b692-a ", false));
+    ok("[prune] a different requester does not see it", !canRequesterSeePrune(pruneRec("iss|b692-a", "one@acme.example"), "iss|b692-b", false));
+    ok("[prune] an empty stored subject is visible to no non-approver, not even an empty one", !canRequesterSeePrune(pruneRec("", "one@acme.example"), "", false) && !canRequesterSeePrune(pruneRec("   ", "one@acme.example"), "", false));
+    ok("[owner-action] a proposer sees their own action whose stored subject is padded", canRequesterSeeOwnerAction(ownerRec("iss|b692-a "), "iss|b692-a", false));
+    ok("[owner-action] a proposer presenting a padded subject sees their own action", canRequesterSeeOwnerAction(ownerRec("iss|b692-a"), " iss|b692-a ", false));
+    ok("[owner-action] a different caller does not see it", !canRequesterSeeOwnerAction(ownerRec("iss|b692-a"), "iss|b692-b", false));
+    ok("[owner-action] a null or empty stored subject is visible to no non-owner", !canRequesterSeeOwnerAction(ownerRec(null), "", false) && !canRequesterSeeOwnerAction(ownerRec(""), "", false) && !canRequesterSeeOwnerAction(ownerRec(null), null, false));
+
+    ok("[restore] a padded maker subject cannot be approved by the same subject under another email", refusedAsSelf(canApprove(restoreRec("iss|b691-a ", "one@acme.example"), "two@acme.example", "iss|b691-a", nowB)));
+    ok("[restore] a padded checker subject cannot approve the same subject under another email", refusedAsSelf(canApprove(restoreRec("iss|b691-a", "one@acme.example"), "two@acme.example", "  iss|b691-a ", nowB)));
+    ok("[restore] a case-differing email under a second subject is refused", refusedAsSelf(canApprove(restoreRec("iss|b691-a", "Same.Person@Acme.example"), "same.person@acme.example", "iss|b691-b", nowB)));
+    ok("[restore] an email in another Unicode form under a second subject is refused", refusedAsSelf(canApprove(restoreRec("iss|b691-a", EMAIL_NFC), EMAIL_NFD, "iss|b691-b", nowB)));
+    ok("[restore] a different person is admitted", canApprove(restoreRec("iss|b691-a", "one@acme.example"), "two@acme.example", "iss|b691-b", nowB).ok === true);
+    const armedRestore = (maker: string, checker: string): RestoreApproval => ({ ...restoreRec(maker, "one@acme.example"), status: "approved", approverSubject: checker, approvedBy: "two@acme.example" });
+    ok("[restore] an armed record whose two subjects differ only in padding is not usable at apply", !isUsableApproval(armedRestore("iss|b691-a ", "iss|b691-a"), nowB));
+    ok("[restore] an armed record with two different subjects is usable at apply", isUsableApproval(armedRestore("iss|b691-a", "iss|b691-b"), nowB));
+
+    ok("[prune] a padded maker subject cannot be approved by the same subject under another email", refusedAsSelf(canApprovePrune(pruneRec("iss|b691-a ", "one@acme.example"), "two@acme.example", "iss|b691-a", nowB)));
+    ok("[prune] a padded checker subject cannot approve the same subject under another email", refusedAsSelf(canApprovePrune(pruneRec("iss|b691-a", "one@acme.example"), "two@acme.example", "  iss|b691-a ", nowB)));
+    ok("[prune] a case-differing email under a second subject is refused", refusedAsSelf(canApprovePrune(pruneRec("iss|b691-a", "Same.Person@Acme.example"), "same.person@acme.example", "iss|b691-b", nowB)));
+    ok("[prune] an email in another Unicode form under a second subject is refused", refusedAsSelf(canApprovePrune(pruneRec("iss|b691-a", EMAIL_NFC), EMAIL_NFD, "iss|b691-b", nowB)));
+    ok("[prune] a different person is admitted", canApprovePrune(pruneRec("iss|b691-a", "one@acme.example"), "two@acme.example", "iss|b691-b", nowB).ok === true);
+    const armedPrune = (maker: string, checker: string): PruneApproval => ({ ...pruneRec(maker, "one@acme.example"), status: "approved", approverSubject: checker, approvedBy: "two@acme.example" });
+    ok("[prune] an armed record whose two subjects differ only in padding is not usable at apply", !isUsablePruneApproval(armedPrune("iss|b691-a ", "iss|b691-a"), nowB));
+    ok("[prune] an armed record with two different subjects is usable at apply", isUsablePruneApproval(armedPrune("iss|b691-a", "iss|b691-b"), nowB));
   }
 
   // =========================================================================================
