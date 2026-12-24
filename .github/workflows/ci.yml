@@ -243,7 +243,9 @@ jobs:
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
         with: { egress-policy: audit }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: engine, persist-credentials: false }
+        # fetch-tags: test/validate-cf-config-surface-count.ts reads the registry at the release tag the README
+        # names, from the local tag; without the tags it fails closed.
+        with: { path: engine, persist-credentials: false, fetch-tags: true }
       # The PUBLIC reader, pinned to its current release tag. It is public, so the checkout is anonymous
       # and needs no token.
       # fetch-depth 0 also fetches main, so origin/main exists and the sibling-freshness gates measure the tag's lag instead of refusing on an unknown one.
