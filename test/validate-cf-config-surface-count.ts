@@ -25,6 +25,7 @@
 // Print only (machine-readable line, no PASS banner): the JSON line is always emitted on its own.
 
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { PROVEN_WRITE_SURFACES } from "../src/sources/cf-config-write-generated.ts";
 import {
   CF_CONFIG_INBAND_COUNT,
@@ -33,6 +34,7 @@ import {
   CF_CONFIG_SURFACES,
   CF_CONFIG_TIER_COUNTS,
 } from "../src/sources/cf-config-surfaces.ts";
+import { countsAtTag, gradeReadmePin, readmeClaims, readmeTags, tagExists } from "./lib/cf-config-readme-pin.ts";
 import { verdictReached } from "./lib/verdict-guard.ts";
 
 // The DOCUMENTED counts: the numbers prose may quote. They are pinned here so a registry change that
@@ -132,17 +134,57 @@ for (const id of RETIRED_SURFACE_IDS) {
   }
 }
 
-// [1e] the engine README quotes the live counts
+// [1e] the README states the counts of the release tag it tells a reader to install.
+// The Quick start clones one tag ("git clone --branch vX.Y.Z"), so the figures on the README are that tag's
+// registry, read from the local git object store (test/lib/cf-config-readme-pin.ts), and not the counts of
+// the commit the README sits on. It FAILS when the README and the tag's registry differ, when the named tag
+// does not exist in this checkout, and when the README names no tag or two different tags. It needs no
+// network: the tag is a local ref (a "git clone --branch" has it; CI checks out with fetch-tags).
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
-const readmeClaims = [
-  `captures ${liveTotal} configuration surfaces (${liveScope.zone} zone-scoped, ${liveScope.account} account-scoped)`,
-  `| ${liveTotal} zone and account surfaces (`,
-  `the ${liveTotal} split into ${liveTiers.idempotent} idempotent, ${liveTiers.ordered} ordered and ${liveTiers.reprovision} reprovision`,
-];
-for (const claim of readmeClaims) {
-  if (!readme.includes(claim)) {
-    failures += 1;
-    console.error(`  FAIL README.md does not contain the live count text: ${claim}`);
+for (const line of await gradeReadmePin(repoRoot, readme)) {
+  failures += 1;
+  console.error(`  FAIL ${line}`);
+}
+
+// [1f] negative controls for [1e]: each plant changes the real README one way, and the pin must refuse it for
+// that reason. A plant the pin accepts, or refuses for another reason, is a failure of the pin itself.
+{
+  const named = readmeTags(readme);
+  if (named.length === 1 && tagExists(repoRoot, named[0] ?? "")) {
+    const tag = named[0] ?? "";
+    const atTag = await countsAtTag(repoRoot, tag);
+    const plant = (label: string, text: string, expectInLine: string): void => {
+      if (text === readme) {
+        failures += 1;
+        console.error(`  FAIL negative control "${label}" did not change the README`);
+        return;
+      }
+      // Each plant is graded on its own, so the pin's verdict on the real README above cannot hide it.
+      pendingPlants.push(gradeReadmePin(repoRoot, text).then((lines) => {
+        if (!lines.some((l) => l.includes(expectInLine))) {
+          failures += 1;
+          console.error(`  FAIL negative control "${label}" was not refused for its reason (wanted "${expectInLine}"; got: ${lines.length === 0 ? "accepted" : lines.join(" | ")})`);
+        }
+      }));
+    };
+    const pendingPlants: Promise<void>[] = [];
+    const wrong = atTag.total === 308 ? "307" : "308";
+    for (const claim of readmeClaims(atTag)) {
+      plant(`planted ${wrong} against ${tag}: ${claim.slice(0, 30)}`, readme.replace(claim, claim.replace(String(atTag.total), wrong)), claim);
+    }
+    plant("a tag that does not exist", readme.replaceAll(tag, "v9.9.9"), "does not exist");
+    plant("a branch name, not a tag", readme.replaceAll(`--branch ${tag}`, "--branch main"), "not a release tag");
+    // The tag still appears in the prose, so only the clone line can fail it.
+    plant("the clone line carries no tag, the prose still does", readme.replace(`git clone --branch ${tag} `, "git clone "), "names no release tag");
+    plant("no clone line and no tag anywhere", readme.replaceAll(`--branch ${tag}`, "").replaceAll(tag, ""), "names no release tag");
+    plant("a second clone line with another tag", `${readme}\ngit clone --branch v0.0.1 https://example.invalid/engine\n`, "more than one release tag");
+    plant("the prose names another tag", readme.replace(`\`--branch ${tag}\` selects`, "`--branch stable` selects"), "more than one release tag");
+    plant("a -b clone line names another tag", `${readme}\ngit clone -b stable https://example.invalid/engine\n`, "more than one release tag");
+    plant("a --depth 1 --branch clone line names another tag", `${readme}\ngit clone --depth 1 --branch stable https://example.invalid/engine\n`, "more than one release tag");
+    plant("a --branch=TAG form names another tag", `${readme}\ngit clone --branch=stable https://example.invalid/engine\n`, "more than one release tag");
+    plant("a bare tag in prose names another tag", `${readme}\nInstall v0.0.1 first.\n`, "more than one release tag");
+    await Promise.all(pendingPlants);
   }
 }
 
