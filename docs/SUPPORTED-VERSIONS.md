@@ -21,8 +21,7 @@ and how the engine tells an operator that the running release is near its end of
 - `0.3.10` is supported until `2027-02-07T21:09:56.764Z`, which is 90 days later.
 - From `2027-01-08T21:09:56.764Z`, 30 days before that date, the console shows a notice for `0.3.10`.
 - After `2027-02-07T21:09:56.764Z`, `0.3.10` is end of life, and the console shows a stronger notice.
-- `0.3.11` is supported until 90 days after the time the channel records for `0.3.13`.
-- `0.3.13` is the latest release, so it has no `supportedUntil`.
+- `0.3.11` is the latest release, so it has no `supportedUntil`.
 
 The severity of a security fix, and the time to ship it, follow the remediation SLA in
 [SECURITY.md](../SECURITY.md#risk-based-remediation-sla).

@@ -522,8 +522,13 @@ function main(): void {
     const deploy = quick.indexOf("npm run deploy");
     ok("the quick start signs in before `npm run deploy`", login >= 0 && deploy > login);
     ok("the quick start states the 5 to 12 minute preflight", /5 to 12 minutes/.test(quick.slice(0, quick.indexOf("\n## ", 3))));
-    ok("the quick start names --admin-token and --owner-email", /--admin-token/.test(quick) && /--owner-email=/.test(quick));
-    ok("the quick start does not say a deploy with no terminal prints a token unasked", !/with neither, it takes the admin-token path/.test(quick) && /without making a token/.test(quick));
+    // The Quick start installs a release tag, so it describes that tag's first-Owner step: a prompt that offers an
+    // emailed set-up link or an admin token, with the admin token as the default. It names no flag for that step,
+    // because the tag does not read one, and it does not say a deploy with no terminal prints a token unasked.
+    ok("the quick start says the first Owner step asks for an emailed set-up link or an admin token", /asks for an emailed set-up link or an admin token/.test(quick));
+    ok("the quick start says the admin token is the default", /the admin token is the default/.test(quick));
+    ok("the quick start names no first-Owner flag (--admin-token, --owner-email)", !/--admin-token|--owner-email/.test(quick));
+    ok("the quick start does not say a deploy with no terminal prints a token unasked", !/with neither, it takes the admin-token path/.test(quick));
   }
 
   console.log(`\n${failures === 0 ? "PASS" : "FAIL"} validate-deploy-first-run (${failures} failure(s), ${checks} check(s))`);
