@@ -771,14 +771,14 @@ async function probeObjectLock(): Promise<void> {
       bucket: "container",
       region: "auto",
       accessKeyId: "acct",
-      secretAccessKey: "sv=2022-11-02&se=2027-01-01T00%3A00%3A00Z&sig=abc123",
+      secretAccessKey: "sv=2022-11-02&se=2099-01-01T00%3A00%3A00Z&sig=abc123",
     };
     const fx = installFetch((cap) => (cap.method === "HEAD" ? res(404) : cap.method === "PUT" ? res(201) : cap.method === "DELETE" ? res(202) : res(200)));
     try {
       const p = await probeDestination({} as Env, override);
       ok(
         "probeDestination: an Azure SAS destination reports its credential expiry in the posture",
-        p.ok === true && !!p.ok && p.credentialExpiry?.kind === "sas" && p.credentialExpiry.expiresAtMs === Date.parse("2027-01-01T00:00:00Z"),
+        p.ok === true && !!p.ok && p.credentialExpiry?.kind === "sas" && p.credentialExpiry.expiresAtMs === Date.parse("2099-01-01T00:00:00Z"),
       );
     } finally {
       fx.restore();
